@@ -107,10 +107,34 @@ mut:
 	initialized bool
 }
 
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
 // new_registry constructs an empty validated CapabilityRegistry.
 pub fn new_registry(cfg RegistryConfig) !CapabilityRegistry {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	init_cap := if cfg.max_capabilities < 64 { cfg.max_capabilities } else { 64 }
+	mut nodes := []CapNode{cap: init_cap}
+	unsafe { nodes.flags.set(.noslices) }
+	mono := cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		u64(0)
+	}
+	mut sid := u64(voidptr(mtx)) ^ (mono * u64(0x9e3779b97f4a7c15))
+	if sid == 0 {
+		sid = 1
+	}
+	return CapabilityRegistry{
+		mtx:         mtx
+		store_id:    sid
+		cfg:         cfg
+		nodes:       nodes
+		next_seq:    1
+		initialized: true
+	}
 }
 
 // is_valid reports whether r is initialized.
@@ -123,13 +147,48 @@ pub fn (r &CapabilityRegistry) enforces_os_isolation() bool {
 	return false
 }
 
+fn (r &CapabilityRegistry) find_node_idx(tok CapabilityToken) int {
+	for i := 0; i < r.nodes.len; i++ {
+		if r.nodes[i].id.equal(tok.id) && r.nodes[i].generation == tok.generation {
+			return i
+		}
+	}
+	return -1
+}
+
 // issue_root creates a depth-0 root CapabilityToken for spec.
 pub fn (mut r CapabilityRegistry) issue_root(spec CapabilitySpec) !CapabilityToken {
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability registry')
 	}
 	spec.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	r.mtx.lock()
+	defer {
+		r.mtx.unlock()
+	}
+	if r.nodes.len >= r.cfg.max_capabilities {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'capability registry capacity exceeded')
+	}
+	seq := r.next_seq
+	r.next_seq++
+	id := security.capability_id_from_u64(r.store_id, seq)!
+	gen := u64(1)
+	r.nodes << CapNode{
+		id:              id
+		generation:      gen
+		parent_idx:      -1
+		depth:           0
+		scope:           clone_str(spec.scope)
+		tenant_id:       clone_str(spec.tenant_id)
+		rights:          spec.rights
+		expires_at_unix: spec.expires_at_unix
+		revoked:         false
+	}
+	return CapabilityToken{
+		id:         id
+		store_id:   r.store_id
+		generation: gen
+	}
 }
 
 // delegate creates an attenuated child CapabilityToken; any authority amplification fails atomically.
@@ -138,8 +197,59 @@ pub fn (mut r CapabilityRegistry) delegate(parent CapabilityToken, child_spec Ca
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability registry')
 	}
 	child_spec.validate()!
-	_ = parent
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !parent.is_valid() {
+		return errors.new_literal(err_not_found, .not_found, 'invalid parent capability token')
+	}
+	r.mtx.lock()
+	defer {
+		r.mtx.unlock()
+	}
+	if parent.store_id != r.store_id {
+		return errors.new_literal(err_store_mismatch, .conflict, 'capability token belongs to different store')
+	}
+	p_idx := r.find_node_idx(parent)
+	if p_idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'parent capability not found')
+	}
+	p := r.nodes[p_idx]
+	if p.revoked {
+		return errors.new_literal(err_revoked, .closed, 'parent capability is revoked')
+	}
+	now := r.cfg.clock.now_wall()!.unix_seconds()
+	if now >= p.expires_at_unix {
+		return errors.new_literal(err_expired, .timeout, 'parent capability has expired')
+	}
+	if (p.rights & right_delegate) == 0 {
+		return errors.new_literal(err_scope_denied, .conflict, 'parent capability lacks right_delegate')
+	}
+	if p.depth + 1 > r.cfg.max_delegation_depth || r.nodes.len >= r.cfg.max_capabilities {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'capability delegation depth or capacity exceeded')
+	}
+	if (child_spec.rights & ~p.rights) != 0 || child_spec.tenant_id != p.tenant_id
+		|| !security.path_contains(p.scope, child_spec.scope)
+		|| child_spec.expires_at_unix > p.expires_at_unix {
+		return errors.new_literal(err_amplification_denied, .conflict, 'delegation amplification denied')
+	}
+	seq := r.next_seq
+	r.next_seq++
+	id := security.capability_id_from_u64(r.store_id, seq)!
+	gen := u64(1)
+	r.nodes << CapNode{
+		id:              id
+		generation:      gen
+		parent_idx:      p_idx
+		depth:           p.depth + 1
+		scope:           clone_str(child_spec.scope)
+		tenant_id:       clone_str(child_spec.tenant_id)
+		rights:          child_spec.rights
+		expires_at_unix: child_spec.expires_at_unix
+		revoked:         false
+	}
+	return CapabilityToken{
+		id:         id
+		store_id:   r.store_id
+		generation: gen
+	}
 }
 
 // revoke marks tok and all transitive descendants revoked, returning the count newly revoked.
@@ -147,8 +257,33 @@ pub fn (mut r CapabilityRegistry) revoke(tok CapabilityToken) !int {
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability registry')
 	}
-	_ = tok
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !tok.is_valid() {
+		return errors.new_literal(err_not_found, .not_found, 'invalid capability token')
+	}
+	r.mtx.lock()
+	defer {
+		r.mtx.unlock()
+	}
+	if tok.store_id != r.store_id {
+		return errors.new_literal(err_store_mismatch, .conflict, 'capability token belongs to different store')
+	}
+	root_idx := r.find_node_idx(tok)
+	if root_idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'capability not found')
+	}
+	if r.nodes[root_idx].revoked {
+		return 0
+	}
+	r.nodes[root_idx].revoked = true
+	mut count := 1
+	for i := root_idx + 1; i < r.nodes.len; i++ {
+		if !r.nodes[i].revoked && r.nodes[i].parent_idx >= 0
+			&& r.nodes[r.nodes[i].parent_idx].revoked {
+			r.nodes[i].revoked = true
+			count++
+		}
+	}
+	return count
 }
 
 // check verifies store identity, generation, revocation, expiry, required_right, and target_scope containment.
@@ -156,10 +291,36 @@ pub fn (mut r CapabilityRegistry) check(tok CapabilityToken, required_right u32,
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability registry')
 	}
-	_ = tok
-	_ = required_right
-	_ = target_scope
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if required_right == 0 || (required_right & ~right_all_valid) != 0
+		|| !security.is_canonical_path(target_scope) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid capability right or target scope')
+	}
+	if !tok.is_valid() {
+		return errors.new_literal(err_not_found, .not_found, 'invalid capability token')
+	}
+	r.mtx.lock()
+	defer {
+		r.mtx.unlock()
+	}
+	if tok.store_id != r.store_id {
+		return errors.new_literal(err_store_mismatch, .conflict, 'capability token belongs to different store')
+	}
+	idx := r.find_node_idx(tok)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'capability not found')
+	}
+	node := r.nodes[idx]
+	if node.revoked {
+		return errors.new_literal(err_revoked, .closed, 'capability has been revoked')
+	}
+	now := r.cfg.clock.now_wall()!.unix_seconds()
+	if now >= node.expires_at_unix {
+		return errors.new_literal(err_expired, .timeout, 'capability has expired')
+	}
+	if (node.rights & required_right) != required_right
+		|| !security.path_contains(node.scope, target_scope) {
+		return errors.new_literal(err_scope_denied, .conflict, 'capability lacks required right or scope')
+	}
 }
 
 // is_revoked reports whether tok is revoked in r.
@@ -167,8 +328,21 @@ pub fn (mut r CapabilityRegistry) is_revoked(tok CapabilityToken) !bool {
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability registry')
 	}
-	_ = tok
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !tok.is_valid() {
+		return errors.new_literal(err_not_found, .not_found, 'invalid capability token')
+	}
+	r.mtx.lock()
+	defer {
+		r.mtx.unlock()
+	}
+	if tok.store_id != r.store_id {
+		return errors.new_literal(err_store_mismatch, .conflict, 'capability token belongs to different store')
+	}
+	idx := r.find_node_idx(tok)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'capability not found')
+	}
+	return r.nodes[idx].revoked
 }
 
 // destroy releases all capability nodes and the mutex idempotently under -gc none.
@@ -216,12 +390,47 @@ pub fn (mut r CapabilityRegistry) open_file_read_capability(tok CapabilityToken,
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid file read capability root or token')
 	}
 	r.check(tok, right_read, root_prefix)!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return FileReadCapability{
+		root_prefix: clone_str(root_prefix)
+		tok:         tok
+		initialized: true
+	}
 }
 
 // token returns the underlying CapabilityToken.
 pub fn (c &FileReadCapability) token() CapabilityToken {
 	return c.tok
+}
+
+fn validate_relative_path(rel_path string) ! {
+	if rel_path == '' || rel_path[0] == `/` || !observe.is_valid_utf8(rel_path) {
+		return errors.new_literal(err_path_escape, .invalid_input, 'invalid relative path')
+	}
+	if rel_path.len >= 2 && rel_path[1] == `:` {
+		return errors.new_literal(err_path_escape, .invalid_input, 'windows drive prefix rejected')
+	}
+	mut seg_start := 0
+	for i := 0; i <= rel_path.len; i++ {
+		if i < rel_path.len {
+			b := rel_path[i]
+			if b == `\\` || b < 0x20 || b == 0x7f {
+				return errors.new_literal(err_path_escape, .invalid_input, 'illegal byte in relative path')
+			}
+		}
+		if i == rel_path.len || rel_path[i] == `/` {
+			seg_len := i - seg_start
+			if seg_len == 0 {
+				return errors.new_literal(err_path_escape, .invalid_input, 'empty path segment rejected')
+			}
+			if seg_len == 1 && rel_path[seg_start] == `.` {
+				return errors.new_literal(err_path_escape, .invalid_input, 'dot segment rejected')
+			}
+			if seg_len == 2 && rel_path[seg_start] == `.` && rel_path[seg_start + 1] == `.` {
+				return errors.new_literal(err_path_escape, .invalid_input, 'parent traversal segment rejected')
+			}
+			seg_start = i + 1
+		}
+	}
 }
 
 // resolve_relative_path validates rel_path lexically against escape AND re-checks live authority in r (revocation/expiry/scope).
@@ -232,8 +441,30 @@ pub fn (c &FileReadCapability) resolve_relative_path(mut r CapabilityRegistry, r
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability registry')
 	}
-	_ = rel_path
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	validate_relative_path(rel_path)!
+	is_root := c.root_prefix == '/'
+	full_len := if is_root { 1 + rel_path.len } else { c.root_prefix.len + 1 + rel_path.len }
+	mut buf := []u8{len: full_len, cap: full_len}
+	mut pos := 0
+	if !is_root {
+		for i := 0; i < c.root_prefix.len; i++ {
+			buf[pos] = c.root_prefix[i]
+			pos++
+		}
+	}
+	buf[pos] = `/`
+	pos++
+	for i := 0; i < rel_path.len; i++ {
+		buf[pos] = rel_path[i]
+		pos++
+	}
+	full_path := buf.bytestr()
+	unsafe { buf.free() }
+	r.check(c.tok, right_read, full_path) or {
+		unsafe { full_path.free() }
+		return err
+	}
+	return full_path
 }
 
 // destroy releases root_prefix idempotently under -gc none.
@@ -299,7 +530,21 @@ pub fn (mut r CapabilityRegistry) open_network_egress_capability(tok CapabilityT
 		rule.validate()!
 	}
 	r.check(tok, right_network_egress, scope)!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut rules_copy := []EgressRule{cap: rules.len}
+	unsafe { rules_copy.flags.set(.noslices) }
+	for rule in rules {
+		rules_copy << EgressRule{
+			scheme: clone_str(rule.scheme)
+			host:   clone_str(rule.host)
+			port:   rule.port
+		}
+	}
+	return NetworkEgressCapability{
+		scope:       clone_str(scope)
+		rules:       rules_copy
+		tok:         tok
+		initialized: true
+	}
 }
 
 // token returns the underlying CapabilityToken.
@@ -312,10 +557,16 @@ pub fn (c &NetworkEgressCapability) authorize_destination(mut r CapabilityRegist
 	if !c.initialized || !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized network egress capability or registry')
 	}
-	_ = scheme
-	_ = host
-	_ = port
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	r.check(c.tok, right_network_egress, c.scope)!
+	if scheme == '' || host == '' || port == 0 {
+		return errors.new_literal(err_egress_denied, .conflict, 'invalid egress destination')
+	}
+	for rule in c.rules {
+		if rule.scheme == scheme && rule.host == host && rule.port == port {
+			return
+		}
+	}
+	return errors.new_literal(err_egress_denied, .conflict, 'egress destination not in allowlist')
 }
 
 // destroy releases owned scope and rules idempotently under -gc none.

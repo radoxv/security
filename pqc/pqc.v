@@ -281,16 +281,70 @@ pub fn (mut c ParsedKeyContainer) destroy() {
 	c.alg = .unset
 }
 
+fn alg_to_wire_code(alg PqcAlgorithm) !u16 {
+	return match alg {
+		.ml_kem_512 { u16(1) }
+		.ml_kem_768 { u16(2) }
+		.ml_kem_1024 { u16(3) }
+		.ml_dsa_44 { u16(4) }
+		.ml_dsa_65 { u16(5) }
+		.ml_dsa_87 { u16(6) }
+		.slh_dsa_sha2_128s { u16(7) }
+		.slh_dsa_sha2_128f { u16(8) }
+		.slh_dsa_sha2_192s { u16(9) }
+		.slh_dsa_sha2_256s { u16(10) }
+		.unset {
+			errors.new_literal(err_unsupported_algorithm, .unsupported, 'unset pqc algorithm')
+		}
+	}
+}
+
+fn wire_code_to_alg(code u16) !PqcAlgorithm {
+	return match code {
+		1 { PqcAlgorithm.ml_kem_512 }
+		2 { PqcAlgorithm.ml_kem_768 }
+		3 { PqcAlgorithm.ml_kem_1024 }
+		4 { PqcAlgorithm.ml_dsa_44 }
+		5 { PqcAlgorithm.ml_dsa_65 }
+		6 { PqcAlgorithm.ml_dsa_87 }
+		7 { PqcAlgorithm.slh_dsa_sha2_128s }
+		8 { PqcAlgorithm.slh_dsa_sha2_128f }
+		9 { PqcAlgorithm.slh_dsa_sha2_192s }
+		10 { PqcAlgorithm.slh_dsa_sha2_256s }
+		else {
+			errors.new_literal(err_container_corrupt, .corrupt, 'unknown key container algorithm code')
+		}
+	}
+}
+
 // encode_key_container_into serializes alg and exact-length public key_bytes into dst atomically.
 pub fn encode_key_container_into(alg PqcAlgorithm, key_bytes []u8, mut dst []u8) !int {
 	p := params_for(alg)!
 	if key_bytes.len != p.public_key_bytes {
 		return errors.new_literal(err_size_mismatch, .invalid_input, 'public key length does not match fips params')
 	}
-	if dst.len < key_container_header_bytes + key_bytes.len {
+	total := key_container_header_bytes + key_bytes.len
+	if dst.len < total {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for key container')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	code := alg_to_wire_code(alg)!
+	dst[0] = `P`
+	dst[1] = `Q`
+	dst[2] = `C`
+	dst[3] = `K`
+	dst[4] = u8(key_container_version >> 8)
+	dst[5] = u8(key_container_version & 0xff)
+	dst[6] = u8(code >> 8)
+	dst[7] = u8(code & 0xff)
+	klen := u32(key_bytes.len)
+	dst[8] = u8(klen >> 24)
+	dst[9] = u8((klen >> 16) & 0xff)
+	dst[10] = u8((klen >> 8) & 0xff)
+	dst[11] = u8(klen & 0xff)
+	for i := 0; i < key_bytes.len; i++ {
+		dst[key_container_header_bytes + i] = key_bytes[i]
+	}
+	return total
 }
 
 // parse_key_container parses a bounded key container and verifies alg is in allowed and length matches FIPS.
@@ -298,8 +352,50 @@ pub fn parse_key_container(data []u8, allowed []PqcAlgorithm, max_bytes int) !Pa
 	if allowed.len == 0 || max_bytes <= key_container_header_bytes {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'empty allowlist or invalid max_bytes')
 	}
-	_ = data
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if data.len < key_container_header_bytes || data.len > max_bytes {
+		return errors.new_literal(err_container_corrupt, .corrupt, 'key container truncated or exceeds max_bytes')
+	}
+	if data[0] != `P` || data[1] != `Q` || data[2] != `C` || data[3] != `K` {
+		return errors.new_literal(err_container_corrupt, .corrupt, 'invalid key container magic')
+	}
+	ver := (u16(data[4]) << 8) | u16(data[5])
+	if ver != key_container_version {
+		return errors.new_literal(err_container_corrupt, .corrupt, 'unsupported key container version')
+	}
+	code := (u16(data[6]) << 8) | u16(data[7])
+	alg := wire_code_to_alg(code)!
+	mut is_allowed := false
+	for a in allowed {
+		if a == alg {
+			is_allowed = true
+			break
+		}
+	}
+	if !is_allowed {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'key container algorithm not in allowlist')
+	}
+	declared_len := (u32(data[8]) << 24) | (u32(data[9]) << 16) | (u32(data[10]) << 8) | u32(data[11])
+	actual_len := u32(data.len - key_container_header_bytes)
+	if declared_len != actual_len {
+		return errors.new_literal(err_container_corrupt, .corrupt, 'key container payload length mismatch')
+	}
+	p := params_for(alg)!
+	if int(declared_len) != p.public_key_bytes {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'key container payload size does not match fips params')
+	}
+	key_len := int(declared_len)
+	mut cloned := []u8{len: key_len, cap: key_len}
+	unsafe { cloned.flags.set(.noslices) }
+	for i := 0; i < key_len; i++ {
+		cloned[i] = data[key_container_header_bytes + i]
+	}
+	digest := inspect.sha256_bytes(cloned)
+	return ParsedKeyContainer{
+		alg:         alg
+		key_bytes:   cloned
+		key_digest:  digest
+		initialized: true
+	}
 }
 
 // ProviderCapabilities describes runtime-discovered PQC provider metadata without false certification.
@@ -438,14 +534,54 @@ pub fn (p KemProvider) capabilities() ProviderCapabilities {
 	return p.ref.capabilities
 }
 
+struct KemDecapCtx {
+	provider   KemProvider
+	alg        PqcAlgorithm
+	ciphertext []u8
+mut:
+	scratch []u8
+}
+
+fn kem_decap_op(secret_key []u8, user_data voidptr) !int {
+	mut ctx := unsafe { &KemDecapCtx(user_data) }
+	ctx.provider.ref.decap_fn(ctx.provider.ref.self, ctx.alg, secret_key, ctx.ciphertext, mut
+		ctx.scratch)!
+	return ctx.scratch.len
+}
+
 // encapsulate validates exact FIPS 203 sizes and stages output atomically into an owned KemEncapOutput.
 pub fn (p KemProvider) encapsulate(alg PqcAlgorithm, public_key []u8) !KemEncapOutput {
 	if !p.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized kem provider')
 	}
-	_ = alg
-	_ = public_key
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !p.capabilities().supports(alg) {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'kem algorithm not supported by provider')
+	}
+	params := params_for(alg)!
+	if !params.is_kem {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'algorithm is not a kem')
+	}
+	if public_key.len != params.public_key_bytes {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'public key size does not match fips params')
+	}
+	mut ct := []u8{len: params.ciphertext_or_sig_bytes, cap: params.ciphertext_or_sig_bytes}
+	unsafe { ct.flags.set(.noslices) }
+	mut ss := []u8{len: params.shared_secret_bytes, cap: params.shared_secret_bytes}
+	unsafe { ss.flags.set(.noslices) }
+	p.ref.encap_fn(p.ref.self, alg, public_key, mut ct, mut ss) or {
+		memory.zeroize_bytes(mut ss)
+		unsafe {
+			ss.free()
+			ct.free()
+		}
+		return err
+	}
+	return KemEncapOutput{
+		alg:           alg
+		ciphertext:    ct
+		shared_secret: ss
+		initialized:   true
+	}
 }
 
 // decapsulate_into validates key usage (.kem_encap_decap) and exact FIPS 203 sizes, staging shared secret atomically into dst.
@@ -453,11 +589,44 @@ pub fn (p KemProvider) decapsulate_into(alg PqcAlgorithm, key &primitives.Key, c
 	if !p.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized kem provider')
 	}
-	_ = alg
-	_ = key
-	_ = ciphertext
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !p.capabilities().supports(alg) {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'kem algorithm not supported by provider')
+	}
+	params := params_for(alg)!
+	if !params.is_kem {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'algorithm is not a kem')
+	}
+	if ciphertext.len != params.ciphertext_or_sig_bytes {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'ciphertext size does not match fips params')
+	}
+	if dst.len < params.shared_secret_bytes {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for shared secret')
+	}
+	mut scratch := []u8{len: params.shared_secret_bytes, cap: params.shared_secret_bytes}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		if scratch.len > 0 {
+			memory.zeroize_bytes(mut scratch)
+		}
+		if scratch.cap > 0 {
+			unsafe { scratch.free() }
+		}
+	}
+	mut ctx := &KemDecapCtx{
+		provider:   p
+		alg:        alg
+		ciphertext: ciphertext
+		scratch:    scratch
+	}
+	defer {
+		unsafe { free(ctx) }
+	}
+	written := key.with_key_for_usage(pqc_to_algorithm_id(alg), .kem_encap_decap, false,
+		kem_decap_op, voidptr(ctx))!
+	for i := 0; i < written; i++ {
+		dst[i] = ctx.scratch[i]
+	}
+	return written
 }
 
 // PqcSignFn signs message under alg and secret_key into dst.
@@ -508,6 +677,20 @@ pub fn (p PqcSignatureProvider) is_valid() bool {
 	return p.self_tested && p.ref.verify_fn != unsafe { nil }
 }
 
+struct PqcSignCtx {
+	provider PqcSignatureProvider
+	alg      PqcAlgorithm
+	message  []u8
+mut:
+	scratch []u8
+}
+
+fn pqc_sign_op(secret_key []u8, user_data voidptr) !int {
+	mut ctx := unsafe { &PqcSignCtx(user_data) }
+	return ctx.provider.ref.sign_fn(ctx.provider.ref.self, ctx.alg, secret_key, ctx.message, mut
+		ctx.scratch)
+}
+
 // sign_into validates active primitives.Key (.sign_verify) and exact FIPS 204/205 sizes, staging output atomically into dst.
 pub fn (p PqcSignatureProvider) sign_into(alg PqcAlgorithm, key &primitives.Key, message []u8, mut dst []u8) !int {
 	if !p.is_valid() {
@@ -516,11 +699,44 @@ pub fn (p PqcSignatureProvider) sign_into(alg PqcAlgorithm, key &primitives.Key,
 	if p.ref.sign_fn == unsafe { nil } {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'pqc provider has no sign callback')
 	}
-	_ = alg
-	_ = key
-	_ = message
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !p.ref.capabilities.supports(alg) {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'signature algorithm not supported by provider')
+	}
+	params := params_for(alg)!
+	if params.is_kem {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'algorithm is not a signature algorithm')
+	}
+	if dst.len < params.ciphertext_or_sig_bytes {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for signature')
+	}
+	mut scratch := []u8{len: params.ciphertext_or_sig_bytes, cap: params.ciphertext_or_sig_bytes}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		if scratch.len > 0 {
+			memory.zeroize_bytes(mut scratch)
+		}
+		if scratch.cap > 0 {
+			unsafe { scratch.free() }
+		}
+	}
+	mut ctx := &PqcSignCtx{
+		provider: p
+		alg:      alg
+		message:  message
+		scratch:  scratch
+	}
+	defer {
+		unsafe { free(ctx) }
+	}
+	written := key.with_key_for_usage(pqc_to_algorithm_id(alg), .sign_verify, true, pqc_sign_op,
+		voidptr(ctx))!
+	if written <= 0 || written > params.ciphertext_or_sig_bytes || written > dst.len {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'provider produced invalid signature length')
+	}
+	for i := 0; i < written; i++ {
+		dst[i] = ctx.scratch[i]
+	}
+	return written
 }
 
 // verify validates exact FIPS 204/205 public key and signature lengths, failing with err_verify_failed on mismatch.
@@ -528,11 +744,24 @@ pub fn (p PqcSignatureProvider) verify(alg PqcAlgorithm, public_key []u8, messag
 	if !p.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized pqc signature provider')
 	}
-	_ = alg
-	_ = public_key
-	_ = message
-	_ = signature
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !p.ref.capabilities.supports(alg) {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'signature algorithm not supported by provider')
+	}
+	params := params_for(alg)!
+	if params.is_kem {
+		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'algorithm is not a signature algorithm')
+	}
+	if public_key.len != params.public_key_bytes
+		|| signature.len != params.ciphertext_or_sig_bytes {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'public key or signature size does not match fips params')
+	}
+	ok := p.ref.verify_fn(p.ref.self, alg, public_key, message, signature) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_verify_failed, .corrupt, 'pqc signature verification failed')
+	}
+	if !ok {
+		return errors.new_literal(err_verify_failed, .corrupt, 'pqc signature verification failed')
+	}
 }
 
 // HybridPolicy configures purpose-specific hybrid suite preference and anti-downgrade rules.
@@ -560,7 +789,34 @@ pub fn (p HybridPolicy) validate() ! {
 // select_suite negotiates the highest-preference mutual hybrid suite (or explicit transition) while preventing downgrades.
 pub fn (p HybridPolicy) select_suite(peer_suites []HybridSuite, peer_offers_classical_only bool) !NegotiatedSuite {
 	p.validate()!
-	_ = peer_suites
-	_ = peer_offers_classical_only
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	for ps in peer_suites {
+		if ps == .unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'unset suite in peer_suites')
+		}
+	}
+	for s in p.preferred {
+		if suite_purpose(s) != p.purpose || suite_nist_level(s) < p.min_nist_level {
+			continue
+		}
+		for ps in peer_suites {
+			if ps == s {
+				return NegotiatedSuite{
+					suite:                   s
+					is_classical_transition: false
+					nist_level:              suite_nist_level(s)
+				}
+			}
+		}
+	}
+	if peer_offers_classical_only {
+		if p.downgrade_policy == .forbid_classical_fallback {
+			return errors.new_literal(err_downgrade_rejected, .conflict, 'classical-only fallback rejected by hybrid policy')
+		}
+		return NegotiatedSuite{
+			suite:                   .unset
+			is_classical_transition: true
+			nist_level:              0
+		}
+	}
+	return errors.new_literal(err_unsupported_algorithm, .unsupported, 'no mutually supported hybrid suite')
 }

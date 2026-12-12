@@ -35,7 +35,7 @@ composition, and measured privacy/utility `AccuracyReport` backed by
 - Enums: `PrivacyMechanism`, `ThreatModel`.
 - `ProtocolSpec` (`validate() !` mandates non-empty `disclosed_leakage` and `participants >= 2` for `.mpc`).
 - `EncryptedValue` (`validate() !`, `new_encrypted_value`, `clone()`, `destroy()`).
-- `PrivacyBudgetConfig`, `DisjointPartitionSpend`, `PrivacyBudget` (conservative upward-rounded `1e-9` nano-unit integer accounting; `new_privacy_budget`, `spend_sequential`, `spend_parallel_batch` enforcing unique `partition_id`s, `spent_*`, `remaining_*`, `is_exhausted`, `destroy`).
+- `PrivacyBudgetConfig`, `DisjointPartitionSpend`, `PrivacyBudget` (conservative upward-rounded fixed-point accounting: `1e-9` nano-units for epsilon and `1e-18` atto-units for delta; `new_privacy_budget`, `spend_sequential`, `spend_parallel_batch` enforcing unique `partition_id`s, `spent_*`, `remaining_*`, `is_exhausted`, `destroy`).
 - `AccuracyReport`, `compute_accuracy_report(reference []f64, noisy []f64) !AccuracyReport`.
 - `PrivacyComputeProviderRef` (binds `provider_id`, `mechanism`, `accepted_parameter_digest`, `accepted_format_tag`, `max_in_bytes`, `max_out_bytes`, `eval_fn`, `self_test_fn`), `open_provider(ref) !PrivacyComputeProvider` (`evaluate(mut ctx, spec, operation, input) !EncryptedValue`).
 - Epistemic predicate: `has_builtin_production_fhe() bool` (`false`).

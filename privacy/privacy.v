@@ -111,10 +111,62 @@ mut:
 	initialized       bool
 }
 
+fn clone_str(s string) string {
+	return s.clone()
+}
+
+fn find_field_rule(rules []FieldRule, name string) (FieldRule, bool) {
+	for r in rules {
+		if r.field_name == name {
+			return r, true
+		}
+	}
+	return FieldRule{}, false
+}
+
+fn append_u32_be(mut buf []u8, v u32) {
+	buf << u8((v >> 24) & 0xff)
+	buf << u8((v >> 16) & 0xff)
+	buf << u8((v >> 8) & 0xff)
+	buf << u8(v & 0xff)
+}
+
+fn append_u64_be(mut buf []u8, v u64) {
+	buf << u8((v >> 56) & 0xff)
+	buf << u8((v >> 48) & 0xff)
+	buf << u8((v >> 40) & 0xff)
+	buf << u8((v >> 32) & 0xff)
+	buf << u8((v >> 24) & 0xff)
+	buf << u8((v >> 16) & 0xff)
+	buf << u8((v >> 8) & 0xff)
+	buf << u8(v & 0xff)
+}
+
+fn append_str_bytes(mut buf []u8, s string) {
+	for i := 0; i < s.len; i++ {
+		buf << s[i]
+	}
+}
+
 // new_privacy_policy constructs a validated immutable PrivacyPolicy.
 pub fn new_privacy_policy(cfg PrivacyPolicyConfig) !PrivacyPolicy {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut cloned_rules := []FieldRule{cap: cfg.rules.len}
+	unsafe { cloned_rules.flags.set(.noslices) }
+	for r in cfg.rules {
+		cloned_rules << FieldRule{
+			field_name:     clone_str(r.field_name)
+			classification: r.classification
+			transform:      r.transform
+		}
+	}
+	return PrivacyPolicy{
+		ver:               clone_str(cfg.version)
+		rules:             cloned_rules
+		default_transform: cfg.default_transform
+		max_fields:        cfg.max_fields
+		initialized:       true
+	}
 }
 
 // is_valid reports whether p is initialized.
@@ -192,6 +244,62 @@ pub fn (mut r RedactedRecord) destroy() {
 	r = RedactedRecord{}
 }
 
+fn free_record_fields(mut fields []RecordField) {
+	for i := 0; i < fields.len; i++ {
+		if fields[i].name.len > 0 {
+			unsafe { fields[i].name.free() }
+		}
+		if fields[i].value.len > 0 {
+			unsafe { fields[i].value.free() }
+		}
+	}
+	if fields.cap > 0 {
+		unsafe { fields.free() }
+	}
+}
+
+fn compute_pseudonym(salt []u8, name string, value string) !string {
+	prefix := 'security.privacy.pseudo.v1'
+	total := prefix.len + 8 + salt.len + 8 + name.len + 8 + value.len
+	mut buf := []u8{cap: total}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		if buf.cap > 0 {
+			unsafe { buf.free() }
+		}
+	}
+	append_str_bytes(mut buf, prefix)
+	append_u64_be(mut buf, u64(salt.len))
+	for b in salt {
+		buf << b
+	}
+	append_u64_be(mut buf, u64(name.len))
+	append_str_bytes(mut buf, name)
+	append_u64_be(mut buf, u64(value.len))
+	append_str_bytes(mut buf, value)
+	d := inspect.sha256_bytes(buf)
+	full_hex := d.hex()!
+	defer {
+		if full_hex.len > 0 {
+			unsafe { full_hex.free() }
+		}
+	}
+	// Format 'pseudo:' + first 16 hex chars without intermediate slice allocs.
+	out_len := 7 + 16
+	unsafe {
+		mut obuf := malloc_noscan(out_len + 1)
+		p := 'pseudo:'
+		for i := 0; i < 7; i++ {
+			obuf[i] = p[i]
+		}
+		for i := 0; i < 16; i++ {
+			obuf[7 + i] = full_hex[i]
+		}
+		obuf[out_len] = 0
+		return tos(obuf, out_len)
+	}
+}
+
 // redact_record applies pol and redactor to fields; pseudonymization requires non-empty salt and sets is_anonymized=false.
 pub fn redact_record(fields []RecordField, pol &PrivacyPolicy, redactor observe.RedactorRef, salt []u8) !RedactedRecord {
 	if !pol.is_valid() || !redactor.is_valid() {
@@ -200,8 +308,98 @@ pub fn redact_record(fields []RecordField, pol &PrivacyPolicy, redactor observe.
 	if fields.len > pol.max_fields {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'record fields exceed max_fields')
 	}
-	_ = salt
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut out_fields := []RecordField{cap: fields.len}
+	unsafe { out_fields.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok {
+			for i := 0; i < out_fields.len; i++ {
+				if out_fields[i].name.len > 0 {
+					unsafe { out_fields[i].name.free() }
+				}
+				if out_fields[i].value.len > 0 {
+					unsafe { out_fields[i].value.free() }
+				}
+			}
+			if out_fields.cap > 0 {
+				unsafe { out_fields.free() }
+			}
+		}
+	}
+	mut max_cls := DataClassification.unset
+	mut has_pseudo := false
+	mut all_anon := true
+	for f in fields {
+		if f.name == '' {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'empty record field name')
+		}
+		rule, found := find_field_rule(pol.rules, f.name)
+		cls := if found { rule.classification } else { DataClassification.confidential }
+		xform := if found { rule.transform } else { pol.default_transform }
+		match xform {
+			.drop {
+				continue
+			}
+			.redact {
+				if int(cls) > int(max_cls) {
+					max_cls = cls
+				}
+				rep := redactor.replacement()
+				val := if rep != '' { clone_str(rep) } else { clone_str('[REDACTED]') }
+				out_fields << RecordField{
+					name:  clone_str(f.name)
+					value: val
+				}
+			}
+			.pseudonymize {
+				if salt.len == 0 {
+					return errors.new_literal(err_invalid_input, .invalid_input, 'pseudonymization requires non-empty salt')
+				}
+				if int(cls) > int(max_cls) {
+					max_cls = cls
+				}
+				pval := compute_pseudonym(salt, f.name, f.value)!
+				has_pseudo = true
+				all_anon = false
+				out_fields << RecordField{
+					name:  clone_str(f.name)
+					value: pval
+				}
+			}
+			.pass_through {
+				if int(cls) > int(max_cls) {
+					max_cls = cls
+				}
+				if int(cls) >= int(DataClassification.pii) {
+					all_anon = false
+				}
+				max_b := redactor.max_value_bytes()
+				san_val, _ := redactor.sanitize_text(f.value, if max_b > 0 { max_b } else { 4096 },
+					.truncate)!
+				out_fields << RecordField{
+					name:  clone_str(f.name)
+					value: san_val
+				}
+			}
+			.unset {
+				return errors.new_literal(err_invalid_config, .invalid_input, 'unset field transform')
+			}
+		}
+	}
+	if max_cls == .unset {
+		max_cls = .public_data
+	}
+	if has_pseudo {
+		all_anon = false
+	}
+	ok = true
+	return RedactedRecord{
+		fields:                 out_fields
+		max_classification:     max_cls
+		contains_pseudonymized: has_pseudo
+		is_anonymized:          all_anon
+		initialized:            true
+	}
 }
 
 // classify_schema classifies every field of a codec.schema.Schema according to pol (defaults unclassified to .confidential).
@@ -209,7 +407,20 @@ pub fn classify_schema(s &schema.Schema, pol &PrivacyPolicy) ![]DataClassificati
 	if !s.is_valid() || !pol.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized schema or privacy policy')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	n := s.field_count()
+	mut out := []DataClassification{cap: n}
+	unsafe { out.flags.set(.noslices) }
+	for i := 0; i < n; i++ {
+		fv := s.field_at(i) or {
+			if out.cap > 0 {
+				unsafe { out.free() }
+			}
+			return err
+		}
+		rule, found := find_field_rule(pol.rules, fv.name)
+		out << if found { rule.classification } else { DataClassification.confidential }
+	}
+	return out
 }
 
 // ConsentStoreConfig configures bounded capacity and clock for ConsentStore.
@@ -249,7 +460,16 @@ mut:
 // new_consent_store constructs an empty validated ConsentStore.
 pub fn new_consent_store(cfg ConsentStoreConfig) !ConsentStore {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	init_cap := if cfg.max_records < 64 { cfg.max_records } else { 64 }
+	mut entries := []ConsentEntry{cap: init_cap}
+	unsafe { entries.flags.set(.noslices) }
+	return ConsentStore{
+		mtx:         sync.new_mutex()
+		max_records: cfg.max_records
+		clk:         cfg.clock
+		entries:     entries
+		initialized: true
+	}
 }
 
 // is_valid reports whether s is initialized.
@@ -266,7 +486,28 @@ pub fn (mut s ConsentStore) grant(subject_id string, purpose string, expires_at_
 	if subject_id == '' || purpose == '' || expires_at_unix <= 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid consent arguments')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	for i := 0; i < s.entries.len; i++ {
+		if s.entries[i].subject_id == subject_id && s.entries[i].purpose == purpose {
+			if s.entries[i].revoked {
+				return errors.new_literal(err_consent_revoked, .closed, 'consent permanently revoked')
+			}
+			s.entries[i].expires_at_unix = expires_at_unix
+			return
+		}
+	}
+	if s.entries.len >= s.max_records {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'consent store capacity exceeded')
+	}
+	s.entries << ConsentEntry{
+		subject_id:      clone_str(subject_id)
+		purpose:         clone_str(purpose)
+		expires_at_unix: expires_at_unix
+		revoked:         false
+	}
 }
 
 // revoke revokes consent for (subject_id, purpose) permanently.
@@ -277,7 +518,17 @@ pub fn (mut s ConsentStore) revoke(subject_id string, purpose string) ! {
 	if subject_id == '' || purpose == '' {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid consent arguments')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	for i := 0; i < s.entries.len; i++ {
+		if s.entries[i].subject_id == subject_id && s.entries[i].purpose == purpose {
+			s.entries[i].revoked = true
+			return
+		}
+	}
+	return errors.new_literal(err_consent_missing, .not_found, 'consent record not found')
 }
 
 // check verifies active, non-revoked, non-expired consent for (subject_id, purpose).
@@ -289,7 +540,23 @@ pub fn (mut s ConsentStore) check(subject_id string, purpose string) ! {
 	if subject_id == '' || purpose == '' {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid consent arguments')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	for i := 0; i < s.entries.len; i++ {
+		if s.entries[i].subject_id == subject_id && s.entries[i].purpose == purpose {
+			if s.entries[i].revoked {
+				return errors.new_literal(err_consent_revoked, .closed, 'consent revoked')
+			}
+			now := s.clk.now_wall()!
+			if now.unix_seconds() >= s.entries[i].expires_at_unix {
+				return errors.new_literal(err_retention_expired, .timeout, 'consent expired')
+			}
+			return
+		}
+	}
+	return errors.new_literal(err_consent_missing, .not_found, 'consent missing')
 }
 
 // destroy releases all consent entries and the mutex idempotently under -gc none.
@@ -330,13 +597,36 @@ mut:
 	initialized bool
 }
 
+fn compute_receipt_digest(record_id string, data_digest inspect.Digest, deleted_at clock.Timestamp) inspect.Digest {
+	prefix := 'security.privacy.deletion.v1'
+	total := prefix.len + 4 + record_id.len + 32 + 8 + 4
+	mut buf := []u8{cap: total}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		if buf.cap > 0 {
+			unsafe { buf.free() }
+		}
+	}
+	append_str_bytes(mut buf, prefix)
+	append_u32_be(mut buf, u32(record_id.len))
+	append_str_bytes(mut buf, record_id)
+	db := data_digest.bytes()
+	for i := 0; i < 32; i++ {
+		buf << db[i]
+	}
+	append_u64_be(mut buf, u64(deleted_at.unix_seconds()))
+	append_u32_be(mut buf, u32(deleted_at.nanoseconds()))
+	return inspect.sha256_bytes(buf)
+}
+
 // verify_deletion_receipt recomputes the canonical SHA-256 receipt_digest and returns true iff intact.
 pub fn verify_deletion_receipt(r &DeletionReceipt) bool {
 	if !r.initialized || r.record_id == '' || !r.data_digest.is_valid() || !r.deleted_at.is_valid()
 		|| !r.receipt_digest.is_valid() {
 		return false
 	}
-	return false
+	expected := compute_receipt_digest(r.record_id, r.data_digest, r.deleted_at)
+	return expected.equal(r.receipt_digest)
 }
 
 // destroy releases record_id idempotently under -gc none.
@@ -387,7 +677,16 @@ mut:
 // new_retention_registry constructs an empty validated RetentionRegistry.
 pub fn new_retention_registry(cfg RetentionConfig) !RetentionRegistry {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	init_cap := if cfg.max_records < 64 { cfg.max_records } else { 64 }
+	mut entries := []RetentionEntry{cap: init_cap}
+	unsafe { entries.flags.set(.noslices) }
+	return RetentionRegistry{
+		mtx:         sync.new_mutex()
+		max_records: cfg.max_records
+		clk:         cfg.clock
+		entries:     entries
+		initialized: true
+	}
 }
 
 // is_valid reports whether r is initialized.
@@ -403,7 +702,29 @@ pub fn (mut r RetentionRegistry) register(record_id string, data_digest inspect.
 	if record_id == '' || !data_digest.is_valid() || retention_sec <= 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid retention registration')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	r.mtx.@lock()
+	defer {
+		r.mtx.unlock()
+	}
+	for i := 0; i < r.entries.len; i++ {
+		if r.entries[i].record_id == record_id {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'duplicate retention record_id')
+		}
+	}
+	if r.entries.len >= r.max_records {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'retention registry capacity exceeded')
+	}
+	now := r.clk.now_wall()!
+	now_sec := now.unix_seconds()
+	if now_sec > max_i64 - retention_sec {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'retention expiry timestamp overflow')
+	}
+	r.entries << RetentionEntry{
+		record_id:       clone_str(record_id)
+		data_digest:     data_digest
+		expires_at_unix: now_sec + retention_sec
+		deleted:         false
+	}
 }
 
 // is_expired reports whether record_id has passed its retention deadline.
@@ -411,8 +732,20 @@ pub fn (mut r RetentionRegistry) is_expired(record_id string) !bool {
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized retention registry')
 	}
-	_ = record_id
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if record_id == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'empty retention record_id')
+	}
+	r.mtx.@lock()
+	defer {
+		r.mtx.unlock()
+	}
+	for i := 0; i < r.entries.len; i++ {
+		if r.entries[i].record_id == record_id {
+			now := r.clk.now_wall()!
+			return now.unix_seconds() >= r.entries[i].expires_at_unix
+		}
+	}
+	return errors.new_literal(err_not_found, .not_found, 'retention record not found')
 }
 
 // mark_deleted marks record_id deleted and returns a SHA-256 DeletionReceipt.
@@ -420,8 +753,32 @@ pub fn (mut r RetentionRegistry) mark_deleted(record_id string) !DeletionReceipt
 	if !r.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized retention registry')
 	}
-	_ = record_id
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if record_id == '' {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'empty retention record_id')
+	}
+	r.mtx.@lock()
+	defer {
+		r.mtx.unlock()
+	}
+	for i := 0; i < r.entries.len; i++ {
+		if r.entries[i].record_id == record_id {
+			if r.entries[i].deleted {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'retention record already deleted')
+			}
+			now := r.clk.now_wall()!
+			r.entries[i].deleted = true
+			rcpt_digest := compute_receipt_digest(r.entries[i].record_id, r.entries[i].data_digest,
+				now)
+			return DeletionReceipt{
+				record_id:      clone_str(r.entries[i].record_id)
+				data_digest:    r.entries[i].data_digest
+				deleted_at:     now
+				receipt_digest: rcpt_digest
+				initialized:    true
+			}
+		}
+	}
+	return errors.new_literal(err_not_found, .not_found, 'retention record not found')
 }
 
 // destroy releases all retention entries and the mutex idempotently under -gc none.
@@ -465,7 +822,7 @@ pub fn (f DataFlowRule) validate() ! {
 }
 
 // authorize_export enforces DataFlowRule directly against a policy-produced RedactedRecord and live ConsentStore.
-// Fails closed with err_export_denied (conflict) on zone mismatch, classification overflow, pseudonymized public export,
+// Fails closed with err_export_denied (conflict) on zone mismatch, classification overflow, raw/pseudonymized PII public export,
 // or missing/revoked/expired consent.
 pub fn authorize_export(flow DataFlowRule, actual_source_zone string, actual_dest_zone string, rec &RedactedRecord, subject_id string, mut consents ConsentStore) ! {
 	flow.validate()!
@@ -481,8 +838,9 @@ pub fn authorize_export(flow DataFlowRule, actual_source_zone string, actual_des
 	if int(rec.max_classification) > int(flow.max_classification) {
 		return errors.new_literal(err_export_denied, .conflict, 'record classification exceeds flow ceiling')
 	}
-	if rec.contains_pseudonymized && flow.clearance == .public_export {
-		return errors.new_literal(err_export_denied, .conflict, 'pseudonymized data is not anonymized and cannot be exported publicly')
+	if flow.clearance == .public_export
+		&& (rec.contains_pseudonymized || int(rec.max_classification) >= int(DataClassification.pii)) {
+		return errors.new_literal(err_export_denied, .conflict, 'pii or pseudonymized data cannot be exported publicly')
 	}
 	if flow.required_purpose != '' {
 		if subject_id == '' || !consents.is_valid() {

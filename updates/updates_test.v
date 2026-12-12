@@ -1,0 +1,312 @@
+module updates
+
+import base.clock
+import base.context as bctx
+import base.errors
+import inspect
+import observe
+import os
+import security.primitives
+import time
+
+fn upd_test_selftest(_ voidptr) ! {
+	return
+}
+
+fn upd_test_verify(_ voidptr, pub_key []u8, message []u8, signature []u8) !bool {
+	mut mac := []u8{len: 32, cap: 32}
+	unsafe { mac.flags.set(.noslices) }
+	defer {
+		unsafe { mac.free() }
+	}
+	_ = primitives.hmac_sha256_into(pub_key, message, mut mac)!
+	return primitives.constant_time_equal(mac, signature)
+}
+
+fn make_upd_provider() !primitives.SignatureProvider {
+	return primitives.open_signature_provider(primitives.SignatureProviderRef{
+		self:         unsafe { nil }
+		name:         'test-upd-ed25519'
+		algorithm:    .ed25519
+		verify_fn:    upd_test_verify
+		self_test_fn: upd_test_selftest
+	})
+}
+
+fn sign_pkg(pub_key []u8, pkg ReleasePackage) ![]u8 {
+	mut p := pkg.canonical_payload()!
+	defer {
+		unsafe { p.free() }
+	}
+	mut mac := []u8{len: 32, cap: 32}
+	unsafe { mac.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { mac.free() }
+		}
+	}
+	_ = primitives.hmac_sha256_into(pub_key, p, mut mac)!
+	ok = true
+	return mac
+}
+
+fn sign_ticket(pub_key []u8, t RollbackTicket) ![]u8 {
+	mut p := t.canonical_payload()!
+	defer {
+		unsafe { p.free() }
+	}
+	mut mac := []u8{len: 32, cap: 32}
+	unsafe { mac.flags.set(.noslices) }
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { mac.free() }
+		}
+	}
+	_ = primitives.hmac_sha256_into(pub_key, p, mut mac)!
+	ok = true
+	return mac
+}
+
+fn test_updates_install_rollback_and_replay_rejection() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	prov := make_upd_provider()!
+
+	mut pub_key := []u8{len: 32, cap: 32, init: u8(0x11)}
+	mut art1 := []u8{len: 8, cap: 8, init: u8(0x01)}
+	mut art2 := []u8{len: 8, cap: 8, init: u8(0x02)}
+	mut dummy_sig := []u8{len: 32, cap: 32, init: u8(0x0a)}
+	unsafe {
+		pub_key.flags.set(.noslices)
+		art1.flags.set(.noslices)
+		art2.flags.set(.noslices)
+		dummy_sig.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			pub_key.free()
+			art1.free()
+			art2.free()
+			dummy_sig.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+	dig2 := inspect.sha256_bytes(art2)
+
+	cfg := UpdaterConfig{
+		updater_id:         'node-1'
+		initial_version:    SemVer{1, 0, 0}
+		initial_epoch:      1
+		initial_digest:     dig1
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .signed_rollback_ticket
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .memory_only
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  8192
+		clock:              clk_ref
+	}
+
+	mut u := open_memory(cfg)!
+	defer {
+		u.destroy()
+	}
+	assert !u.owns_secure_boot_anchor()
+
+	mut ctx := bctx.background()
+	pkg_u := ReleasePackage{
+		version:         SemVer{1, 1, 0}
+		security_epoch:  2
+		artifact_digest: dig2
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig2 := sign_pkg(pub_key, pkg_u)!
+	defer {
+		unsafe { sig2.free() }
+	}
+	pkg := ReleasePackage{
+		...pkg_u
+		signature: sig2
+	}
+	u.install(mut ctx, pkg, art2)!
+	assert u.current_version() == SemVer{1, 1, 0}
+	assert u.current_epoch() == 2
+	assert u.highest_epoch() == 2
+	assert u.state() == .committed
+
+	t_u := RollbackTicket{
+		updater_id:      'node-1'
+		ticket_id:       'tkt-1'
+		from_version:    SemVer{1, 1, 0}
+		from_epoch:      2
+		target_version:  SemVer{1, 0, 0}
+		target_epoch:    1
+		target_digest:   dig1
+		reason:          'regression'
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut t_sig := sign_ticket(pub_key, t_u)!
+	defer {
+		unsafe { t_sig.free() }
+	}
+	tkt := RollbackTicket{
+		...t_u
+		signature: t_sig
+	}
+	u.rollback(mut ctx, tkt)!
+	assert u.state() == .rolled_back
+	assert u.current_version() == SemVer{1, 0, 0}
+	assert u.current_epoch() == 1
+	assert u.highest_epoch() == 2
+
+	// Reinstall 1.1.0 at epoch 2, then try replaying tkt-1 -> must fail
+	u.install(mut ctx, pkg, art2)!
+	if _ := u.rollback(mut ctx, tkt) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_rollback_unauthorized
+		errors.destroy_error(err)
+	}
+}
+
+fn test_updates_file_journal_and_stage_recovery() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	prov := make_upd_provider()!
+
+	mut pub_key := []u8{len: 32, cap: 32, init: u8(0x22)}
+	mut art1 := []u8{len: 8, cap: 8, init: u8(0x01)}
+	mut art2 := []u8{len: 8, cap: 8, init: u8(0x02)}
+	mut art3 := []u8{len: 8, cap: 8, init: u8(0x03)}
+	mut dummy_sig := []u8{len: 32, cap: 32, init: u8(0x0b)}
+	unsafe {
+		pub_key.flags.set(.noslices)
+		art1.flags.set(.noslices)
+		art2.flags.set(.noslices)
+		art3.flags.set(.noslices)
+		dummy_sig.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			pub_key.free()
+			art1.free()
+			art2.free()
+			art3.free()
+			dummy_sig.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+	dig2 := inspect.sha256_bytes(art2)
+	dig3 := inspect.sha256_bytes(art3)
+
+	tmp := os.temp_dir()
+	fname := 'radoxv_sec_upd_test_${os.getpid()}.jrn'
+	jpath := '${tmp}${os.path_separator}${fname}'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe {
+			tmp.free()
+			fname.free()
+			jpath.free()
+		}
+	}
+
+	cfg := UpdaterConfig{
+		updater_id:         'node-file'
+		initial_version:    SemVer{1, 0, 0}
+		initial_epoch:      1
+		initial_digest:     dig1
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .forbid_rollback
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .fsync_data
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  16384
+		clock:              clk_ref
+	}
+
+	mut ctx := bctx.background()
+	pkg2_u := ReleasePackage{
+		version:         SemVer{1, 1, 0}
+		security_epoch:  2
+		artifact_digest: dig2
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig2 := sign_pkg(pub_key, pkg2_u)!
+	defer {
+		unsafe { sig2.free() }
+	}
+	pkg2 := ReleasePackage{
+		...pkg2_u
+		signature: sig2
+	}
+
+	pkg3_u := ReleasePackage{
+		version:         SemVer{1, 2, 0}
+		security_epoch:  3
+		artifact_digest: dig3
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig3 := sign_pkg(pub_key, pkg3_u)!
+	defer {
+		unsafe { sig3.free() }
+	}
+	pkg3 := ReleasePackage{
+		...pkg3_u
+		signature: sig3
+	}
+
+	mut u1 := open_file(jpath, cfg)!
+	u1.install(mut ctx, pkg2, art2)!
+	u1.stage_only(mut ctx, pkg3, art3)!
+	u1.destroy()
+
+	mut u2 := open_file(jpath, cfg)!
+	defer {
+		u2.destroy()
+	}
+	rep := u2.recover()!
+	assert rep.recovered_state == .committed
+	assert rep.active_version == SemVer{1, 1, 0}
+	assert rep.active_epoch == 2
+	assert rep.highest_seen_epoch == 2
+	assert rep.fallback_triggered
+	// Verify uncommitted staged epoch 3 did NOT inflate live or recovered highest_seen_epoch.
+	assert u2.highest_epoch() == 2
+	u2.destroy()
+}

@@ -84,10 +84,55 @@ pub fn (a ProvenanceAttestation) validate() ! {
 	}
 }
 
+fn append_u32_be(mut dst []u8, v u32) {
+	dst << u8((v >> 24) & u32(0xff))
+	dst << u8((v >> 16) & u32(0xff))
+	dst << u8((v >> 8) & u32(0xff))
+	dst << u8(v & u32(0xff))
+}
+
+fn append_i64_be(mut dst []u8, v i64) {
+	u := u64(v)
+	dst << u8((u >> 56) & u64(0xff))
+	dst << u8((u >> 48) & u64(0xff))
+	dst << u8((u >> 40) & u64(0xff))
+	dst << u8((u >> 32) & u64(0xff))
+	dst << u8((u >> 24) & u64(0xff))
+	dst << u8((u >> 16) & u64(0xff))
+	dst << u8((u >> 8) & u64(0xff))
+	dst << u8(u & u64(0xff))
+}
+
+fn append_len_str(mut dst []u8, s string) {
+	append_u32_be(mut dst, u32(s.len))
+	for i := 0; i < s.len; i++ {
+		dst << s[i]
+	}
+}
+
 // canonical_payload returns a deterministic caller-owned byte buffer covered by SignatureEnvelope.
 pub fn (a ProvenanceAttestation) canonical_payload() ![]u8 {
 	a.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	tag := 'security.provenance.v1'
+	total := tag.len + 4 + a.subject_name.len + 32 + 1 + 4 + a.builder_id.len + 4 +
+		a.source_repo.len + 4 + a.source_commit.len + 8 + 8
+	mut out := []u8{cap: total}
+	unsafe { out.flags.set(.noslices) }
+	for i := 0; i < tag.len; i++ {
+		out << tag[i]
+	}
+	append_len_str(mut out, a.subject_name)
+	dig := a.subject_digest.bytes()
+	for i := 0; i < 32; i++ {
+		out << dig[i]
+	}
+	out << u8(a.predicate_kind)
+	append_len_str(mut out, a.builder_id)
+	append_len_str(mut out, a.source_repo)
+	append_len_str(mut out, a.source_commit)
+	append_i64_be(mut out, a.issued_at_unix)
+	append_i64_be(mut out, a.expires_at_unix)
+	return out
 }
 
 // SignatureEnvelope pairs a signing key ID, approved algorithm, and raw signature bytes.
@@ -254,7 +299,144 @@ pub fn verify_provenance(expected_subject inspect.Digest, att ProvenanceAttestat
 	if !sig_provider.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized signature provider')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	digest_matched := att.subject_digest.equal(expected_subject)
+	if !digest_matched {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_digest_mismatch
+			predicate_kind:        att.predicate_kind
+			digest_matched:        false
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	if is_sbom_predicate(att.predicate_kind) {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_predicate_kind
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	mut root_idx := -1
+	for i := 0; i < policy.roots.len; i++ {
+		if policy.roots[i].key_id == sig.key_id && policy.roots[i].algorithm == sig.algorithm
+			&& sig_provider.algorithm() == policy.roots[i].algorithm {
+			root_idx = i
+			break
+		}
+	}
+	if root_idx < 0 {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_untrusted_root
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	root := policy.roots[root_idx]
+	mut pred_ok := false
+	for pk in root.allowed_predicates {
+		if pk == att.predicate_kind {
+			pred_ok = true
+			break
+		}
+	}
+	if !pred_ok {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_predicate_kind
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	mut builder_ok := false
+	for b in root.allowed_builders {
+		if b == att.builder_id {
+			builder_ok = true
+			break
+		}
+	}
+	if !builder_ok {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_untrusted_builder
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	mut repo_ok := false
+	for r in root.allowed_repos {
+		if r == att.source_repo {
+			repo_ok = true
+			break
+		}
+	}
+	if !repo_ok {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_untrusted_repo
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	now_ts := policy.clock.now_wall()!
+	now := now_ts.unix_seconds()
+	if now >= att.expires_at_unix || now < att.issued_at_unix
+		|| (now - att.issued_at_unix) > policy.max_age_sec {
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_expired
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	mut payload := att.canonical_payload()!
+	defer {
+		unsafe { payload.free() }
+	}
+	sig_provider.verify(root.public_key, payload, sig.signature) or {
+		errors.destroy_error(err)
+		return ProvenanceEvidence{
+			subject_digest:        att.subject_digest
+			verdict:               .rejected_signature_invalid
+			predicate_kind:        att.predicate_kind
+			digest_matched:        true
+			signature_verified:    false
+			is_drift_release_gate: false
+			initialized:           true
+		}
+	}
+	return ProvenanceEvidence{
+		subject_digest:        att.subject_digest
+		verdict:               .verified
+		verified_key_id:       root.key_id.clone()
+		verified_builder_id:   att.builder_id.clone()
+		predicate_kind:        att.predicate_kind
+		digest_matched:        true
+		signature_verified:    true
+		is_drift_release_gate: false
+		initialized:           true
+	}
 }
 
 // verify_manifest_provenance verifies provenance for an inspect.artifacts.Manifest's artifact digest.

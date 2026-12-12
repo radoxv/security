@@ -4,6 +4,74 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
-- Initial `0.1.0` repository structure, documentation, hardened 15-module public
-  V interfaces, and 15 draft DRIFT behavioural contracts (pending owner approval
-  and Phase 4 implementation).
+- No unreleased changes since `0.1.0`.
+
+## 0.1.0
+
+- Root module `security` (`120000..120099`): `Principal` (borrowed vs owned),
+  `ResourceRef`, `Action`, `CapabilityId`, `Decision`, `is_canonical_path`,
+  segment-boundary `path_contains`, and mutex-synchronized, redacted,
+  length-prefixed SHA-256 hash-chained `AuditLog` (`verify_chain`, `verify_entries`).
+- Submodule `security.primitives` (`120100..120199`): explicit `AlgorithmId`
+  allowlists and algorithm-to-usage bindings, zero-leak FIPS 180-4
+  SHA-256/384/512, RFC 4231 HMAC-SHA-256, RFC 5869 HKDF-SHA-256, `run_builtin_kat`,
+  `crypto.subtle` constant-time equality, staged OS CSPRNG `EntropySource`,
+  key-bound `NonceGuard` with optional crash-persistence hook, zeroized private
+  `Key` lifecycle, and self-test-gated `AeadProvider` / `SignatureProvider`.
+- Submodule `security.pqc` (`120200..120299`): exact NIST FIPS 203/204/205
+  parameter tables (`ML-KEM`, `ML-DSA`, `SLH-DSA`), bounded `"PQCK"` v1
+  `KeyContainer` codec, purpose-separated anti-downgrade `HybridPolicy`,
+  honest `ProviderCapabilities`, and self-test-gated `KemProvider` /
+  `PqcSignatureProvider`.
+- Submodule `security.inventory` (`120300..120399`): static crypto asset
+  discovery over `inspect.Project` with explicit `UnknownAsset` disclosure for
+  ambiguous family imports and C FFI, retention-horizon `MigrationPlan`, and
+  `codec.json`-validated CBOM JSON export.
+- Submodule `security.secrets` (`120400..120499`): non-logging `SecretBytes`
+  with scoped `expose()` and best-effort `memory.zeroize_bytes`, tenant-scoped
+  versioned `SecretStore` with rotation, rollback policy, and authoritative
+  `VaultProviderRef` delegation, plus `SecretRedactor`.
+- Submodule `security.identity` (`120500..120599`): strict unpadded base64url
+  and `codec.json` RFC 7515/7519 `TokenVerifier` (`peek_header`, issuer-bound
+  `verify_hs256` and `verify_with_provider`, rejecting `alg=none`, algorithm
+  confusion, duplicate JSON keys, exclusive expiry, and nonce mismatch),
+  issuer-namespaced `Identity`, and CSPRNG-backed `SessionStore` with permanent
+  revocation and expired-session reclamation.
+- Submodule `security.capabilities` (`120600..120699`): store-bound opaque
+  `CapabilityToken`, strictly attenuating `CapabilityRegistry` with cascading
+  revocation, and live-registry-checked `FileReadCapability` and
+  `NetworkEgressCapability`.
+- Submodule `security.policy` (`120700..120799`): immutable versioned
+  `PolicySet` with order-independent length-prefixed SHA-256 digest and
+  trusted-clock default-deny `authorize()` enforcing issuer/tenant binding,
+  segment-boundary resource matching, and explicit-deny dominance.
+- Submodule `security.sandbox` (`120800..120899`): unified `sandbox` +
+  `security.isolation` boundary enforcing finite `SandboxLimits`, artifact
+  SHA-256 verification, narrowed `EffectiveSandboxPolicy` (manifest mounts,
+  hostcalls, and `.deny_all` when `!needs_network`), explicit `EnforcementMode`,
+  context cancel/deadline mapping, and zero native fallback.
+- Submodule `security.provenance` (`120900..120999`): per-root bound
+  `TrustPolicy` (`allowed_builders`, `allowed_repos`, `allowed_predicates`),
+  `verify_provenance()` / `verify_manifest_provenance()`, `require_trusted()`,
+  rejecting SBOM predicates and separating digest match from authority.
+- Submodule `security.attestation` (`121000..121099`): RFC 9334 RATS
+  `appraise()` with verifier-owned `TrustedEndorsementRoot` signature chains,
+  revocation lists, future-skew & freshness bounds, SHA-256/SHA-384
+  measurements, `.unknown` != `.trusted`, and `require_trusted()`.
+- Submodule `security.updates` (`121100..121199`): signed `ReleasePackage`,
+  monotonic `security_epoch` anti-rollback, single-use journal-persisted
+  `RollbackTicket`, and error-atomic crash-consistent `Updater` recovery backed
+  by `storage.journal.Journal`.
+- Submodule `security.vulnerabilities` (`121200..121299`): multi-segment PURL
+  `ComponentId` normalization, strict SemVer 2.0.0 `compare_semver` (with
+  prerelease precedence), `scan_components()` / `scan_build_plan()`,
+  timestamp-ordered `VexStatement` triage, explicit `UnknownComponent`
+  reporting, and access-gated redacted `IncidentRecord`.
+- Submodule `security.privacy` (`121300..121399`): fail-closed `PrivacyPolicy`,
+  `redact_record()` (`pseudonymization != anonymization`), `classify_schema()`,
+  permanent-revocation `ConsentStore`, `RetentionRegistry` with SHA-256
+  `DeletionReceipt`, and live-consent-checked `authorize_export()`.
+- Submodule `security.privacy_compute` (`121400..121499`): explicit-threat-model
+  `ProtocolSpec`, conservative upward-rounded fixed-point `PrivacyBudget`
+  (`1e-9` epsilon / `1e-18` delta), `kernels.stats`-backed `AccuracyReport`,
+  and self-test-gated `PrivacyComputeProvider`.

@@ -215,8 +215,11 @@ pub fn sha384_into(data []u8, mut dst []u8) !int {
 	if dst.len < sha384_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 48 bytes')
 	}
-	_ = data
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut ctx := sha384_ctx_new()
+	ctx.update(data)
+	ctx.finish_into(mut dst, 6)
+	ctx.zeroize()
+	return sha384_bytes
 }
 
 // sha512_into computes FIPS 180-4 SHA-512 into dst (64 bytes), leaving dst untouched on error.
@@ -224,8 +227,11 @@ pub fn sha512_into(data []u8, mut dst []u8) !int {
 	if dst.len < sha512_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 64 bytes')
 	}
-	_ = data
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut ctx := sha512_ctx_new()
+	ctx.update(data)
+	ctx.finish_into(mut dst, 8)
+	ctx.zeroize()
+	return sha512_bytes
 }
 
 // hmac_sha256_into computes RFC 2104 HMAC-SHA-256 into dst (32 bytes), leaving dst untouched on error.
@@ -233,9 +239,52 @@ pub fn hmac_sha256_into(key []u8, data []u8, mut dst []u8) !int {
 	if dst.len < hmac_sha256_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 32 bytes')
 	}
-	_ = key
-	_ = data
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut key_block := [64]u8{}
+	mut ipad := [64]u8{}
+	mut opad := [64]u8{}
+	mut inner_hash := [32]u8{}
+	mut outer_hash := [32]u8{}
+	if key.len > 64 {
+		mut kctx := sha256_ctx_new()
+		kctx.update(key)
+		kctx.finish_arr(mut inner_hash)
+		kctx.zeroize()
+		for i := 0; i < 32; i++ {
+			key_block[i] = inner_hash[i]
+			inner_hash[i] = 0
+		}
+	} else {
+		for i := 0; i < key.len; i++ {
+			key_block[i] = key[i]
+		}
+	}
+	for i := 0; i < 64; i++ {
+		ipad[i] = key_block[i] ^ 0x36
+		opad[i] = key_block[i] ^ 0x5c
+	}
+	mut ictx := sha256_ctx_new()
+	ictx.update_arr64(ipad)
+	ictx.update(data)
+	ictx.finish_arr(mut inner_hash)
+	ictx.zeroize()
+
+	mut octx := sha256_ctx_new()
+	octx.update_arr64(opad)
+	octx.update_arr32(inner_hash)
+	octx.finish_arr(mut outer_hash)
+	octx.zeroize()
+
+	for i := 0; i < 32; i++ {
+		dst[i] = outer_hash[i]
+		outer_hash[i] = 0
+		inner_hash[i] = 0
+	}
+	for i := 0; i < 64; i++ {
+		key_block[i] = 0
+		ipad[i] = 0
+		opad[i] = 0
+	}
+	return hmac_sha256_bytes
 }
 
 // hmac_sha256_with_key_into computes RFC 2104 HMAC-SHA-256 using an owned Key without exposing raw bytes.
@@ -258,9 +307,14 @@ pub fn hkdf_sha256_extract_into(salt []u8, ikm []u8, mut dst []u8) !int {
 	if dst.len < hmac_sha256_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 32 bytes')
 	}
-	_ = salt
-	_ = ikm
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if salt.len == 0 {
+		zero_salt := []u8{len: hmac_sha256_bytes, cap: hmac_sha256_bytes}
+		defer {
+			unsafe { zero_salt.free() }
+		}
+		return hmac_sha256_into(zero_salt, ikm, mut dst)
+	}
+	return hmac_sha256_into(salt, ikm, mut dst)
 }
 
 // hkdf_sha256_expand_into computes RFC 5869 HKDF-Expand(prk, info, dst.len) into dst.
@@ -271,8 +325,29 @@ pub fn hkdf_sha256_expand_into(prk []u8, info []u8, mut dst []u8) !int {
 	if dst.len == 0 || dst.len > hkdf_sha256_max_bytes {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid hkdf output length')
 	}
-	_ = info
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut t_prev := [32]u8{}
+	mut t_curr := [32]u8{}
+	mut out_pos := 0
+	mut counter := u8(1)
+	for out_pos < dst.len {
+		hmac_sha256_expand_block(prk, t_prev, counter > 1, info, counter, mut t_curr)
+		remaining := dst.len - out_pos
+		take := if remaining < 32 { remaining } else { 32 }
+		for i := 0; i < take; i++ {
+			dst[out_pos + i] = t_curr[i]
+		}
+		for i := 0; i < 32; i++ {
+			t_prev[i] = t_curr[i]
+			t_curr[i] = 0
+		}
+		out_pos += take
+		counter++
+	}
+	for i := 0; i < 32; i++ {
+		t_prev[i] = 0
+		t_curr[i] = 0
+	}
+	return dst.len
 }
 
 // hkdf_sha256_into derives dst.len key bytes via RFC 5869 HKDF-SHA-256 Extract+Expand.
@@ -280,10 +355,13 @@ pub fn hkdf_sha256_into(salt []u8, ikm []u8, info []u8, mut dst []u8) !int {
 	if dst.len == 0 || dst.len > hkdf_sha256_max_bytes {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid hkdf output length')
 	}
-	_ = salt
-	_ = ikm
-	_ = info
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut prk := []u8{len: hmac_sha256_bytes, cap: hmac_sha256_bytes}
+	defer {
+		memory.zeroize_bytes(mut prk)
+		unsafe { prk.free() }
+	}
+	hkdf_sha256_extract_into(salt, ikm, mut prk)!
+	return hkdf_sha256_expand_into(prk, info, mut dst)
 }
 
 // constant_time_equal compares two byte slices in constant time via vlib crypto.subtle.
@@ -291,9 +369,419 @@ pub fn constant_time_equal(a []u8, b []u8) bool {
 	return subtle.constant_time_compare(a, b) == 1
 }
 
+fn kat_eq_fixed32(actual [32]u8, expected [32]u8) bool {
+	mut diff := u8(0)
+	for i := 0; i < 32; i++ {
+		diff |= actual[i] ^ expected[i]
+	}
+	return diff == 0
+}
+
+fn kat_eq_arr32(actual []u8, expected [32]u8) bool {
+	if actual.len != 32 {
+		return false
+	}
+	mut diff := u8(0)
+	for i := 0; i < 32; i++ {
+		diff |= actual[i] ^ expected[i]
+	}
+	return diff == 0
+}
+
+fn kat_eq_arr42(actual []u8, expected [42]u8) bool {
+	if actual.len != 42 {
+		return false
+	}
+	mut diff := u8(0)
+	for i := 0; i < 42; i++ {
+		diff |= actual[i] ^ expected[i]
+	}
+	return diff == 0
+}
+
+fn kat_eq_arr48(actual []u8, expected [48]u8) bool {
+	if actual.len != 48 {
+		return false
+	}
+	mut diff := u8(0)
+	for i := 0; i < 48; i++ {
+		diff |= actual[i] ^ expected[i]
+	}
+	return diff == 0
+}
+
+fn kat_eq_arr64(actual []u8, expected [64]u8) bool {
+	if actual.len != 64 {
+		return false
+	}
+	mut diff := u8(0)
+	for i := 0; i < 64; i++ {
+		diff |= actual[i] ^ expected[i]
+	}
+	return diff == 0
+}
+
 // run_builtin_kat executes official NIST FIPS 180-4, RFC 4231, and RFC 5869 known-answer tests.
 pub fn run_builtin_kat() ! {
-	return errors.new_literal(err_kat_failed, .unsupported, 'not implemented')
+	abc := 'abc'.bytes()
+	defer {
+		unsafe { abc.free() }
+	}
+	empty := []u8{}
+
+	// NIST FIPS 180-4 SHA-256 ("")
+	d256_empty := sha256(empty)
+	d256_empty_bytes := d256_empty.bytes()
+	exp_256_empty := [
+		u8(0xe3),
+		0xb0,
+		0xc4,
+		0x42,
+		0x98,
+		0xfc,
+		0x1c,
+		0x14,
+		0x9a,
+		0xfb,
+		0xf4,
+		0xc8,
+		0x99,
+		0x6f,
+		0xb9,
+		0x24,
+		0x27,
+		0xae,
+		0x41,
+		0xe4,
+		0x64,
+		0x9b,
+		0x93,
+		0x4c,
+		0xa4,
+		0x95,
+		0x99,
+		0x1b,
+		0x78,
+		0x52,
+		0xb8,
+		0x55,
+	]!
+	if !kat_eq_fixed32(d256_empty_bytes, exp_256_empty) {
+		return errors.new_literal(err_kat_failed, .corrupt, 'sha256 empty kat failed')
+	}
+
+	// NIST FIPS 180-4 SHA-256 ("abc")
+	d256_abc := sha256(abc)
+	d256_abc_bytes := d256_abc.bytes()
+	exp_256_abc := [
+		u8(0xba),
+		0x78,
+		0x16,
+		0xbf,
+		0x8f,
+		0x01,
+		0xcf,
+		0xea,
+		0x41,
+		0x41,
+		0x40,
+		0xde,
+		0x5d,
+		0xae,
+		0x22,
+		0x23,
+		0xb0,
+		0x03,
+		0x61,
+		0xa3,
+		0x96,
+		0x17,
+		0x7a,
+		0x9c,
+		0xb4,
+		0x10,
+		0xff,
+		0x61,
+		0xf2,
+		0x00,
+		0x15,
+		0xad,
+	]!
+	if !kat_eq_fixed32(d256_abc_bytes, exp_256_abc) {
+		return errors.new_literal(err_kat_failed, .corrupt, 'sha256 abc kat failed')
+	}
+
+	// NIST FIPS 180-4 SHA-384 ("abc")
+	mut out384 := []u8{len: sha384_bytes, cap: sha384_bytes}
+	defer {
+		unsafe { out384.free() }
+	}
+	sha384_into(abc, mut out384) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_kat_failed, .corrupt, 'sha384 abc kat error')
+	}
+	exp_384_abc := [
+		u8(0xcb),
+		0x00,
+		0x75,
+		0x3f,
+		0x45,
+		0xa3,
+		0x5e,
+		0x8b,
+		0xb5,
+		0xa0,
+		0x3d,
+		0x69,
+		0x9a,
+		0xc6,
+		0x50,
+		0x07,
+		0x27,
+		0x2c,
+		0x32,
+		0xab,
+		0x0e,
+		0xde,
+		0xd1,
+		0x63,
+		0x1a,
+		0x8b,
+		0x60,
+		0x5a,
+		0x43,
+		0xff,
+		0x5b,
+		0xed,
+		0x80,
+		0x86,
+		0x07,
+		0x2b,
+		0xa1,
+		0xe7,
+		0xcc,
+		0x23,
+		0x58,
+		0xba,
+		0xec,
+		0xa1,
+		0x34,
+		0xc8,
+		0x25,
+		0xa7,
+	]!
+	if !kat_eq_arr48(out384, exp_384_abc) {
+		return errors.new_literal(err_kat_failed, .corrupt, 'sha384 abc kat failed')
+	}
+
+	// NIST FIPS 180-4 SHA-512 ("abc")
+	mut out512 := []u8{len: sha512_bytes, cap: sha512_bytes}
+	defer {
+		unsafe { out512.free() }
+	}
+	sha512_into(abc, mut out512) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_kat_failed, .corrupt, 'sha512 abc kat error')
+	}
+	exp_512_abc := [
+		u8(0xdd),
+		0xaf,
+		0x35,
+		0xa1,
+		0x93,
+		0x61,
+		0x7a,
+		0xba,
+		0xcc,
+		0x41,
+		0x73,
+		0x49,
+		0xae,
+		0x20,
+		0x41,
+		0x31,
+		0x12,
+		0xe6,
+		0xfa,
+		0x4e,
+		0x89,
+		0xa9,
+		0x7e,
+		0xa2,
+		0x0a,
+		0x9e,
+		0xee,
+		0xe6,
+		0x4b,
+		0x55,
+		0xd3,
+		0x9a,
+		0x21,
+		0x92,
+		0x99,
+		0x2a,
+		0x27,
+		0x4f,
+		0xc1,
+		0xa8,
+		0x36,
+		0xba,
+		0x3c,
+		0x23,
+		0xa3,
+		0xfe,
+		0xeb,
+		0xbd,
+		0x45,
+		0x4d,
+		0x44,
+		0x23,
+		0x64,
+		0x3c,
+		0xe8,
+		0x0e,
+		0x2a,
+		0x9a,
+		0xc9,
+		0x4f,
+		0xa5,
+		0x4c,
+		0xa4,
+		0x9f,
+	]!
+	if !kat_eq_arr64(out512, exp_512_abc) {
+		return errors.new_literal(err_kat_failed, .corrupt, 'sha512 abc kat failed')
+	}
+
+	// RFC 4231 HMAC-SHA-256 Case 2: key="Jefe", data="what do ya want for nothing?"
+	hmac_key := 'Jefe'.bytes()
+	defer {
+		unsafe { hmac_key.free() }
+	}
+	hmac_data := 'what do ya want for nothing?'.bytes()
+	defer {
+		unsafe { hmac_data.free() }
+	}
+	mut hmac_out := []u8{len: hmac_sha256_bytes, cap: hmac_sha256_bytes}
+	defer {
+		unsafe { hmac_out.free() }
+	}
+	hmac_sha256_into(hmac_key, hmac_data, mut hmac_out) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_kat_failed, .corrupt, 'hmac sha256 kat error')
+	}
+	exp_hmac := [
+		u8(0x5b),
+		0xdc,
+		0xc1,
+		0x46,
+		0xbf,
+		0x60,
+		0x75,
+		0x4e,
+		0x6a,
+		0x04,
+		0x24,
+		0x26,
+		0x08,
+		0x95,
+		0x75,
+		0xc7,
+		0x5a,
+		0x00,
+		0x3f,
+		0x08,
+		0x9d,
+		0x27,
+		0x39,
+		0x83,
+		0x9d,
+		0xec,
+		0x58,
+		0xb9,
+		0x64,
+		0xec,
+		0x38,
+		0x43,
+	]!
+	if !kat_eq_arr32(hmac_out, exp_hmac) {
+		return errors.new_literal(err_kat_failed, .corrupt, 'hmac sha256 kat failed')
+	}
+
+	// RFC 5869 HKDF-SHA-256 Case 1
+	ikm := []u8{len: 22, init: u8(0x0b)}
+	defer {
+		unsafe { ikm.free() }
+	}
+	mut salt := []u8{len: 13, cap: 13}
+	defer {
+		unsafe { salt.free() }
+	}
+	for i := 0; i < 13; i++ {
+		salt[i] = u8(i)
+	}
+	mut info := []u8{len: 10, cap: 10}
+	defer {
+		unsafe { info.free() }
+	}
+	for i := 0; i < 10; i++ {
+		info[i] = u8(0xf0 + i)
+	}
+	mut okm := []u8{len: 42, cap: 42}
+	defer {
+		unsafe { okm.free() }
+	}
+	hkdf_sha256_into(salt, ikm, info, mut okm) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_kat_failed, .corrupt, 'hkdf sha256 kat error')
+	}
+	exp_okm := [
+		u8(0x3c),
+		0xb2,
+		0x5f,
+		0x25,
+		0xfa,
+		0xac,
+		0xd5,
+		0x7a,
+		0x90,
+		0x43,
+		0x4f,
+		0x64,
+		0xd0,
+		0x36,
+		0x2f,
+		0x2a,
+		0x2d,
+		0x2d,
+		0x0a,
+		0x90,
+		0xcf,
+		0x1a,
+		0x5a,
+		0x4c,
+		0x5d,
+		0xb0,
+		0x2d,
+		0x56,
+		0xec,
+		0xc4,
+		0xc5,
+		0xbf,
+		0x34,
+		0x00,
+		0x72,
+		0x08,
+		0xd5,
+		0xb8,
+		0x87,
+		0x18,
+		0x58,
+		0x65,
+	]!
+	if !kat_eq_arr42(okm, exp_okm) {
+		return errors.new_literal(err_kat_failed, .corrupt, 'hkdf sha256 kat failed')
+	}
 }
 
 // EntropyFillFn populates dst with cryptographically secure random bytes or fails closed.
@@ -448,7 +936,20 @@ mut:
 // new_nonce_guard constructs a validated key-bound NonceGuard.
 pub fn new_nonce_guard(cfg NonceGuardConfig) !NonceGuard {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	return NonceGuard{
+		mtx:          mtx
+		bound_key_id: cfg.key_id.clone()
+		policy:       cfg.policy
+		prefix:       cfg.prefix_u32
+		counter:      cfg.start_counter
+		issued:       0
+		entropy:      cfg.entropy
+		persist_fn:   cfg.persist_fn
+		persist_data: cfg.persist_data
+		initialized:  true
+	}
 }
 
 // is_valid reports whether g is initialized.
@@ -469,7 +970,49 @@ pub fn (mut g NonceGuard) next_nonce_into(mut dst []u8) !int {
 	if dst.len < nonce_96_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 12 bytes')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	g.mtx.lock()
+	defer {
+		g.mtx.unlock()
+	}
+	if g.issued >= g.policy.max_messages {
+		return errors.new_literal(err_nonce_exhausted, .limit_exceeded, 'nonce guard exhausted')
+	}
+	if g.policy.mode == .monotonic_counter_96 {
+		cur := g.counter
+		next_c := if cur < max_u64 { cur + 1 } else { max_u64 }
+		if g.persist_fn != unsafe { nil } {
+			g.persist_fn(g.bound_key_id, next_c, g.persist_data) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_provider_unavailable, .unavailable, 'nonce counter persistence failed')
+			}
+		}
+		dst[0] = u8(g.prefix >> 24)
+		dst[1] = u8(g.prefix >> 16)
+		dst[2] = u8(g.prefix >> 8)
+		dst[3] = u8(g.prefix)
+		dst[4] = u8(cur >> 56)
+		dst[5] = u8(cur >> 48)
+		dst[6] = u8(cur >> 40)
+		dst[7] = u8(cur >> 32)
+		dst[8] = u8(cur >> 24)
+		dst[9] = u8(cur >> 16)
+		dst[10] = u8(cur >> 8)
+		dst[11] = u8(cur)
+		g.counter = next_c
+		g.issued++
+		return nonce_96_bytes
+	}
+	mut tmp := []u8{len: nonce_96_bytes, cap: nonce_96_bytes}
+	defer {
+		memory.zeroize_bytes(mut tmp)
+		unsafe { tmp.free() }
+	}
+	g.entropy.fill_into(mut tmp)!
+	for i := 0; i < nonce_96_bytes; i++ {
+		dst[i] = tmp[i]
+	}
+	g.issued++
+	return nonce_96_bytes
 }
 
 // issued_count returns how many nonces have been issued by g under lock.
@@ -548,7 +1091,19 @@ mut:
 pub fn new_key(cfg KeyConfig, raw_bytes []u8) !Key {
 	cfg.validate()!
 	validate_key_material_len(cfg.algorithm, raw_bytes.len)!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mat := []u8{len: raw_bytes.len, cap: raw_bytes.len}
+	unsafe { mat.flags.set(.noslices) }
+	for i := 0; i < raw_bytes.len; i++ {
+		mat[i] = raw_bytes[i]
+	}
+	return Key{
+		id:          cfg.key_id.clone()
+		alg:         cfg.algorithm
+		use:         cfg.usage
+		st:          .active
+		material:    mat
+		initialized: true
+	}
 }
 
 // is_valid reports whether k is initialized and not destroyed.
@@ -709,12 +1264,40 @@ pub fn (p AeadProvider) seal_into(key &Key, nonce []u8, plaintext []u8, aad []u8
 	if !p.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized aead provider')
 	}
-	_ = key
-	_ = nonce
-	_ = plaintext
-	_ = aad
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !key.is_valid() {
+		return errors.new_literal(err_key_state, .conflict, 'key is uninitialized or destroyed')
+	}
+	if key.usage() != .aead_seal_open || key.algorithm() != p.ref.algorithm {
+		return errors.new_literal(err_key_usage_mismatch, .invalid_input, 'key usage or algorithm mismatch')
+	}
+	if key.state() != .active {
+		return errors.new_literal(err_key_state, .conflict, 'sealing requires an active key')
+	}
+	if nonce.len != p.ref.nonce_bytes {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid aead nonce length')
+	}
+	expected_len := plaintext.len + p.ref.tag_bytes
+	if dst.len < expected_len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than ciphertext + tag')
+	}
+	mut scratch := []u8{len: expected_len, cap: expected_len}
+	defer {
+		if scratch.len > 0 {
+			memory.zeroize_bytes(mut scratch)
+		}
+		unsafe { scratch.free() }
+	}
+	n := p.ref.seal_fn(p.ref.self, key.material, nonce, plaintext, aad, mut scratch) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'aead provider seal failed')
+	}
+	if n != expected_len {
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'aead provider returned invalid sealed length')
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = scratch[i]
+	}
+	return n
 }
 
 // seal_with_guard_into obtains the next nonce from a key-bound NonceGuard and seals atomically into dst_nonce and dst.
@@ -725,11 +1308,29 @@ pub fn (p AeadProvider) seal_with_guard_into(key &Key, mut guard NonceGuard, pla
 	if !key.is_valid() || !guard.is_valid() || guard.key_id() != key.key_id() {
 		return errors.new_literal(err_key_usage_mismatch, .conflict, 'nonce guard key_id does not match key')
 	}
-	_ = plaintext
-	_ = aad
-	_ = dst_nonce
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if key.usage() != .aead_seal_open || key.algorithm() != p.ref.algorithm {
+		return errors.new_literal(err_key_usage_mismatch, .invalid_input, 'key usage or algorithm mismatch')
+	}
+	if key.state() != .active {
+		return errors.new_literal(err_key_state, .conflict, 'sealing requires an active key')
+	}
+	if dst_nonce.len < p.ref.nonce_bytes {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'nonce destination buffer too small')
+	}
+	if dst.len < plaintext.len + p.ref.tag_bytes {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than ciphertext + tag')
+	}
+	mut scratch_nonce := []u8{len: p.ref.nonce_bytes, cap: p.ref.nonce_bytes}
+	defer {
+		memory.zeroize_bytes(mut scratch_nonce)
+		unsafe { scratch_nonce.free() }
+	}
+	guard.next_nonce_into(mut scratch_nonce)!
+	n := p.seal_into(key, scratch_nonce, plaintext, aad, mut dst)!
+	for i := 0; i < p.ref.nonce_bytes; i++ {
+		dst_nonce[i] = scratch_nonce[i]
+	}
+	return n
 }
 
 // open_into validates key state, usage, algorithm, nonce/tag lengths, and stages decrypted plaintext atomically (zeroizing scratch on auth failure).
@@ -737,12 +1338,37 @@ pub fn (p AeadProvider) open_into(key &Key, nonce []u8, ciphertext []u8, aad []u
 	if !p.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized aead provider')
 	}
-	_ = key
-	_ = nonce
-	_ = ciphertext
-	_ = aad
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !key.is_valid() {
+		return errors.new_literal(err_key_state, .conflict, 'key is uninitialized or destroyed')
+	}
+	if key.usage() != .aead_seal_open || key.algorithm() != p.ref.algorithm {
+		return errors.new_literal(err_key_usage_mismatch, .invalid_input, 'key usage or algorithm mismatch')
+	}
+	if nonce.len != p.ref.nonce_bytes || ciphertext.len < p.ref.tag_bytes {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid aead nonce or ciphertext length')
+	}
+	expected_len := ciphertext.len - p.ref.tag_bytes
+	if dst.len < expected_len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than plaintext')
+	}
+	mut scratch := []u8{len: expected_len, cap: expected_len}
+	defer {
+		if scratch.len > 0 {
+			memory.zeroize_bytes(mut scratch)
+		}
+		unsafe { scratch.free() }
+	}
+	n := p.ref.open_fn(p.ref.self, key.material, nonce, ciphertext, aad, mut scratch) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_auth_failed, .corrupt, 'aead authentication failed')
+	}
+	if n != expected_len {
+		return errors.new_literal(err_auth_failed, .corrupt, 'aead authentication failed')
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = scratch[i]
+	}
+	return n
 }
 
 // SigSignFn signs message under secret key bytes into dst, returning signature byte length.
@@ -810,10 +1436,34 @@ pub fn (p SignatureProvider) sign_into(key &Key, message []u8, mut dst []u8) !in
 	if p.ref.sign_fn == unsafe { nil } {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider has no sign callback')
 	}
-	_ = key
-	_ = message
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !key.is_valid() {
+		return errors.new_literal(err_key_state, .conflict, 'key is uninitialized or destroyed')
+	}
+	if key.usage() != .sign_verify || key.algorithm() != p.ref.algorithm {
+		return errors.new_literal(err_key_usage_mismatch, .invalid_input, 'key usage or algorithm mismatch')
+	}
+	if key.state() != .active {
+		return errors.new_literal(err_key_state, .conflict, 'signing requires an active key')
+	}
+	if dst.len == 0 {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'empty signature destination buffer')
+	}
+	mut scratch := []u8{len: dst.len, cap: dst.len}
+	defer {
+		memory.zeroize_bytes(mut scratch)
+		unsafe { scratch.free() }
+	}
+	n := p.ref.sign_fn(p.ref.self, key.material, message, mut scratch) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider sign failed')
+	}
+	if n <= 0 || n > dst.len {
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider returned invalid length')
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = scratch[i]
+	}
+	return n
 }
 
 // verify validates inputs and verifies signature, returning err_auth_failed on mismatch (fail closed).
@@ -824,6 +1474,528 @@ pub fn (p SignatureProvider) verify(public_key []u8, message []u8, signature []u
 	if public_key.len == 0 || signature.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'empty public key or signature')
 	}
-	_ = message
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	ok := p.ref.verify_fn(p.ref.self, public_key, message, signature) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_auth_failed, .corrupt, 'signature verification failed')
+	}
+	if !ok {
+		return errors.new_literal(err_auth_failed, .corrupt, 'signature verification failed')
+	}
+}
+
+// Internal zero-alloc FIPS 180-4 SHA-256, SHA-384, and SHA-512 engines.
+
+const k256 = [
+	u32(0x428a2f98),
+	0x71374491,
+	0xb5c0fbcf,
+	0xe9b5dba5,
+	0x3956c25b,
+	0x59f111f1,
+	0x923f82a4,
+	0xab1c5ed5,
+	0xd807aa98,
+	0x12835b01,
+	0x243185be,
+	0x550c7dc3,
+	0x72be5d74,
+	0x80deb1fe,
+	0x9bdc06a7,
+	0xc19bf174,
+	0xe49b69c1,
+	0xefbe4786,
+	0x0fc19dc6,
+	0x240ca1cc,
+	0x2de92c6f,
+	0x4a7484aa,
+	0x5cb0a9dc,
+	0x76f988da,
+	0x983e5152,
+	0xa831c66d,
+	0xb00327c8,
+	0xbf597fc7,
+	0xc6e00bf3,
+	0xd5a79147,
+	0x06ca6351,
+	0x14292967,
+	0x27b70a85,
+	0x2e1b2138,
+	0x4d2c6dfc,
+	0x53380d13,
+	0x650a7354,
+	0x766a0abb,
+	0x81c2c92e,
+	0x92722c85,
+	0xa2bfe8a1,
+	0xa81a664b,
+	0xc24b8b70,
+	0xc76c51a3,
+	0xd192e819,
+	0xd6990624,
+	0xf40e3585,
+	0x106aa070,
+	0x19a4c116,
+	0x1e376c08,
+	0x2748774c,
+	0x34b0bcb5,
+	0x391c0cb3,
+	0x4ed8aa4a,
+	0x5b9cca4f,
+	0x682e6ff3,
+	0x748f82ee,
+	0x78a5636f,
+	0x84c87814,
+	0x8cc70208,
+	0x90befffa,
+	0xa4506ceb,
+	0xbef9a3f7,
+	0xc67178f2,
+]!
+
+const k512 = [
+	u64(0x428a2f98d728ae22),
+	0x7137449123ef65cd,
+	0xb5c0fbcfec4d3b2f,
+	0xe9b5dba58189dbbc,
+	0x3956c25bf348b538,
+	0x59f111f1b605d019,
+	0x923f82a4af194f9b,
+	0xab1c5ed5da6d8118,
+	0xd807aa98a3030242,
+	0x12835b0145706fbe,
+	0x243185be4ee4b28c,
+	0x550c7dc3d5ffb4e2,
+	0x72be5d74f27b896f,
+	0x80deb1fe3b1696b1,
+	0x9bdc06a725c71235,
+	0xc19bf174cf692694,
+	0xe49b69c19ef14ad2,
+	0xefbe4786384f25e3,
+	0x0fc19dc68b8cd5b5,
+	0x240ca1cc77ac9c65,
+	0x2de92c6f592b0275,
+	0x4a7484aa6ea6e483,
+	0x5cb0a9dcbd41fbd4,
+	0x76f988da831153b5,
+	0x983e5152ee66dfab,
+	0xa831c66d2db43210,
+	0xb00327c898fb213f,
+	0xbf597fc7beef0ee4,
+	0xc6e00bf33da88fc2,
+	0xd5a79147930aa725,
+	0x06ca6351e003826f,
+	0x142929670a0e6e70,
+	0x27b70a8546d22ffc,
+	0x2e1b21385c26c926,
+	0x4d2c6dfc5ac42aed,
+	0x53380d139d95b3df,
+	0x650a73548baf63de,
+	0x766a0abb3c77b2a8,
+	0x81c2c92e47edaee6,
+	0x92722c851482353b,
+	0xa2bfe8a14cf10364,
+	0xa81a664bbc423001,
+	0xc24b8b70d0f89791,
+	0xc76c51a30654be30,
+	0xd192e819d6ef5218,
+	0xd69906245565a910,
+	0xf40e35855771202a,
+	0x106aa07032bbd1b8,
+	0x19a4c116b8d2d0c8,
+	0x1e376c085141ab53,
+	0x2748774cdf8eeb99,
+	0x34b0bcb5e19b48a8,
+	0x391c0cb3c5c95a63,
+	0x4ed8aa4ae3418acb,
+	0x5b9cca4f7763e373,
+	0x682e6ff3d6b2b8a3,
+	0x748f82ee5defb2fc,
+	0x78a5636f43172f60,
+	0x84c87814a1f0ab72,
+	0x8cc702081a6439ec,
+	0x90befffa23631e28,
+	0xa4506cebde82bde9,
+	0xbef9a3f7b2c67915,
+	0xc67178f2e372532b,
+	0xca273eceea26619c,
+	0xd186b8c721c0c207,
+	0xeada7dd6cde0eb1e,
+	0xf57d4f7fee6ed178,
+	0x06f067aa72176fba,
+	0x0a637dc5a2c898a6,
+	0x113f9804bef90dae,
+	0x1b710b35131c471b,
+	0x28db77f523047d84,
+	0x32caab7b40c72493,
+	0x3c9ebe0a15c9bebc,
+	0x431d67c49c100d4c,
+	0x4cc5d4becb3e42b6,
+	0x597f299cfc657e2a,
+	0x5fcb6fab3ad6faec,
+	0x6c44198c4a475817,
+]!
+
+struct Sha256Ctx {
+mut:
+	state   [8]u32
+	total   u64
+	buf     [64]u8
+	buf_len int
+}
+
+fn sha256_ctx_new() Sha256Ctx {
+	return Sha256Ctx{
+		state: [
+			u32(0x6a09e667),
+			0xbb67ae85,
+			0x3c6ef372,
+			0xa54ff53a,
+			0x510e527f,
+			0x9b05688c,
+			0x1f83d9ab,
+			0x5be0cd19,
+		]!
+	}
+}
+
+@[inline]
+fn rotr32(x u32, n u32) u32 {
+	return (x >> n) | (x << (32 - n))
+}
+
+fn (mut c Sha256Ctx) compress() {
+	mut w := [64]u32{}
+	for i := 0; i < 16; i++ {
+		j := i * 4
+		w[i] = (u32(c.buf[j]) << 24) | (u32(c.buf[j + 1]) << 16) | (u32(c.buf[j + 2]) << 8) | u32(c.buf[j + 3])
+	}
+	for i := 16; i < 64; i++ {
+		s0 := rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+		s1 := rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1
+	}
+	mut a := c.state[0]
+	mut b := c.state[1]
+	mut cc := c.state[2]
+	mut d := c.state[3]
+	mut e := c.state[4]
+	mut f := c.state[5]
+	mut g := c.state[6]
+	mut h := c.state[7]
+	for i := 0; i < 64; i++ {
+		s1 := rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+		ch := (e & f) ^ ((~e) & g)
+		temp1 := h + s1 + ch + k256[i] + w[i]
+		s0 := rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+		maj := (a & b) ^ (a & cc) ^ (b & cc)
+		temp2 := s0 + maj
+		h = g
+		g = f
+		f = e
+		e = d + temp1
+		d = cc
+		cc = b
+		b = a
+		a = temp1 + temp2
+	}
+	c.state[0] += a
+	c.state[1] += b
+	c.state[2] += cc
+	c.state[3] += d
+	c.state[4] += e
+	c.state[5] += f
+	c.state[6] += g
+	c.state[7] += h
+	for i := 0; i < 64; i++ {
+		w[i] = 0
+	}
+}
+
+fn (mut c Sha256Ctx) update_byte(b u8) {
+	c.buf[c.buf_len] = b
+	c.buf_len++
+	c.total++
+	if c.buf_len == 64 {
+		c.compress()
+		c.buf_len = 0
+	}
+}
+
+fn (mut c Sha256Ctx) update(data []u8) {
+	for i := 0; i < data.len; i++ {
+		c.update_byte(data[i])
+	}
+}
+
+fn (mut c Sha256Ctx) update_arr32(data [32]u8) {
+	for i := 0; i < 32; i++ {
+		c.update_byte(data[i])
+	}
+}
+
+fn (mut c Sha256Ctx) update_arr64(data [64]u8) {
+	for i := 0; i < 64; i++ {
+		c.update_byte(data[i])
+	}
+}
+
+fn (mut c Sha256Ctx) finish_arr(mut out [32]u8) {
+	bit_len := c.total << 3
+	c.buf[c.buf_len] = 0x80
+	c.buf_len++
+	if c.buf_len > 56 {
+		for c.buf_len < 64 {
+			c.buf[c.buf_len] = 0
+			c.buf_len++
+		}
+		c.compress()
+		c.buf_len = 0
+	}
+	for c.buf_len < 56 {
+		c.buf[c.buf_len] = 0
+		c.buf_len++
+	}
+	c.buf[56] = u8(bit_len >> 56)
+	c.buf[57] = u8(bit_len >> 48)
+	c.buf[58] = u8(bit_len >> 40)
+	c.buf[59] = u8(bit_len >> 32)
+	c.buf[60] = u8(bit_len >> 24)
+	c.buf[61] = u8(bit_len >> 16)
+	c.buf[62] = u8(bit_len >> 8)
+	c.buf[63] = u8(bit_len)
+	c.compress()
+	for i := 0; i < 8; i++ {
+		w := c.state[i]
+		out[i * 4] = u8(w >> 24)
+		out[i * 4 + 1] = u8(w >> 16)
+		out[i * 4 + 2] = u8(w >> 8)
+		out[i * 4 + 3] = u8(w)
+	}
+}
+
+fn (mut c Sha256Ctx) zeroize() {
+	for i := 0; i < 8; i++ {
+		c.state[i] = 0
+	}
+	for i := 0; i < 64; i++ {
+		c.buf[i] = 0
+	}
+	c.total = 0
+	c.buf_len = 0
+}
+
+fn hmac_sha256_expand_block(key []u8, t_prev [32]u8, has_prev bool, info []u8, counter u8, mut out [32]u8) {
+	mut key_block := [64]u8{}
+	mut ipad := [64]u8{}
+	mut opad := [64]u8{}
+	mut inner_hash := [32]u8{}
+	if key.len > 64 {
+		mut kctx := sha256_ctx_new()
+		kctx.update(key)
+		kctx.finish_arr(mut inner_hash)
+		kctx.zeroize()
+		for i := 0; i < 32; i++ {
+			key_block[i] = inner_hash[i]
+			inner_hash[i] = 0
+		}
+	} else {
+		for i := 0; i < key.len; i++ {
+			key_block[i] = key[i]
+		}
+	}
+	for i := 0; i < 64; i++ {
+		ipad[i] = key_block[i] ^ 0x36
+		opad[i] = key_block[i] ^ 0x5c
+	}
+	mut ictx := sha256_ctx_new()
+	ictx.update_arr64(ipad)
+	if has_prev {
+		ictx.update_arr32(t_prev)
+	}
+	ictx.update(info)
+	ictx.update_byte(counter)
+	ictx.finish_arr(mut inner_hash)
+	ictx.zeroize()
+
+	mut octx := sha256_ctx_new()
+	octx.update_arr64(opad)
+	octx.update_arr32(inner_hash)
+	octx.finish_arr(mut out)
+	octx.zeroize()
+
+	for i := 0; i < 32; i++ {
+		inner_hash[i] = 0
+	}
+	for i := 0; i < 64; i++ {
+		key_block[i] = 0
+		ipad[i] = 0
+		opad[i] = 0
+	}
+}
+
+struct Sha512Ctx {
+mut:
+	state    [8]u64
+	total_lo u64
+	total_hi u64
+	buf      [128]u8
+	buf_len  int
+}
+
+fn sha384_ctx_new() Sha512Ctx {
+	return Sha512Ctx{
+		state: [
+			u64(0xcbbb9d5dc1059ed8),
+			0x629a292a367cd507,
+			0x9159015a3070dd17,
+			0x152fecd8f70e5939,
+			0x67332667ffc00b31,
+			0x8eb44a8768581511,
+			0xdb0c2e0d64f98fa7,
+			0x47b5481dbefa4fa4,
+		]!
+	}
+}
+
+fn sha512_ctx_new() Sha512Ctx {
+	return Sha512Ctx{
+		state: [
+			u64(0x6a09e667f3bcc908),
+			0xbb67ae8584caa73b,
+			0x3c6ef372fe94f82b,
+			0xa54ff53a5f1d36f1,
+			0x510e527fade682d1,
+			0x9b05688c2b3e6c1f,
+			0x1f83d9abfb41bd6b,
+			0x5be0cd19137e2179,
+		]!
+	}
+}
+
+@[inline]
+fn rotr64(x u64, n u64) u64 {
+	return (x >> n) | (x << (64 - n))
+}
+
+fn (mut c Sha512Ctx) compress() {
+	mut w := [80]u64{}
+	for i := 0; i < 16; i++ {
+		j := i * 8
+		w[i] = (u64(c.buf[j]) << 56) | (u64(c.buf[j + 1]) << 48) | (u64(c.buf[j + 2]) << 40) | (u64(c.buf[j + 3]) << 32) | (u64(c.buf[j + 4]) << 24) | (u64(c.buf[j + 5]) << 16) | (u64(c.buf[j +
+			6]) << 8) | u64(c.buf[j + 7])
+	}
+	for i := 16; i < 80; i++ {
+		s0 := rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7)
+		s1 := rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6)
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1
+	}
+	mut a := c.state[0]
+	mut b := c.state[1]
+	mut cc := c.state[2]
+	mut d := c.state[3]
+	mut e := c.state[4]
+	mut f := c.state[5]
+	mut g := c.state[6]
+	mut h := c.state[7]
+	for i := 0; i < 80; i++ {
+		s1 := rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)
+		ch := (e & f) ^ ((~e) & g)
+		temp1 := h + s1 + ch + k512[i] + w[i]
+		s0 := rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
+		maj := (a & b) ^ (a & cc) ^ (b & cc)
+		temp2 := s0 + maj
+		h = g
+		g = f
+		f = e
+		e = d + temp1
+		d = cc
+		cc = b
+		b = a
+		a = temp1 + temp2
+	}
+	c.state[0] += a
+	c.state[1] += b
+	c.state[2] += cc
+	c.state[3] += d
+	c.state[4] += e
+	c.state[5] += f
+	c.state[6] += g
+	c.state[7] += h
+	for i := 0; i < 80; i++ {
+		w[i] = 0
+	}
+}
+
+fn (mut c Sha512Ctx) update(data []u8) {
+	for i := 0; i < data.len; i++ {
+		c.buf[c.buf_len] = data[i]
+		c.buf_len++
+		c.total_lo++
+		if c.total_lo == 0 {
+			c.total_hi++
+		}
+		if c.buf_len == 128 {
+			c.compress()
+			c.buf_len = 0
+		}
+	}
+}
+
+fn (mut c Sha512Ctx) finish_into(mut dst []u8, num_words int) {
+	bit_lo := c.total_lo << 3
+	bit_hi := (c.total_hi << 3) | (c.total_lo >> 61)
+	c.buf[c.buf_len] = 0x80
+	c.buf_len++
+	if c.buf_len > 112 {
+		for c.buf_len < 128 {
+			c.buf[c.buf_len] = 0
+			c.buf_len++
+		}
+		c.compress()
+		c.buf_len = 0
+	}
+	for c.buf_len < 112 {
+		c.buf[c.buf_len] = 0
+		c.buf_len++
+	}
+	c.buf[112] = u8(bit_hi >> 56)
+	c.buf[113] = u8(bit_hi >> 48)
+	c.buf[114] = u8(bit_hi >> 40)
+	c.buf[115] = u8(bit_hi >> 32)
+	c.buf[116] = u8(bit_hi >> 24)
+	c.buf[117] = u8(bit_hi >> 16)
+	c.buf[118] = u8(bit_hi >> 8)
+	c.buf[119] = u8(bit_hi)
+	c.buf[120] = u8(bit_lo >> 56)
+	c.buf[121] = u8(bit_lo >> 48)
+	c.buf[122] = u8(bit_lo >> 40)
+	c.buf[123] = u8(bit_lo >> 32)
+	c.buf[124] = u8(bit_lo >> 24)
+	c.buf[125] = u8(bit_lo >> 16)
+	c.buf[126] = u8(bit_lo >> 8)
+	c.buf[127] = u8(bit_lo)
+	c.compress()
+	for i := 0; i < num_words; i++ {
+		w := c.state[i]
+		dst[i * 8] = u8(w >> 56)
+		dst[i * 8 + 1] = u8(w >> 48)
+		dst[i * 8 + 2] = u8(w >> 40)
+		dst[i * 8 + 3] = u8(w >> 32)
+		dst[i * 8 + 4] = u8(w >> 24)
+		dst[i * 8 + 5] = u8(w >> 16)
+		dst[i * 8 + 6] = u8(w >> 8)
+		dst[i * 8 + 7] = u8(w)
+	}
+}
+
+fn (mut c Sha512Ctx) zeroize() {
+	for i := 0; i < 8; i++ {
+		c.state[i] = 0
+	}
+	for i := 0; i < 128; i++ {
+		c.buf[i] = 0
+	}
+	c.total_lo = 0
+	c.total_hi = 0
+	c.buf_len = 0
 }

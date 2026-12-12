@@ -109,10 +109,87 @@ pub fn (e AttestationEvidence) validate() ! {
 	check_unique_measurements(e.measurements)!
 }
 
+fn append_u32_be(mut dst []u8, v u32) {
+	dst << u8((v >> 24) & u32(0xff))
+	dst << u8((v >> 16) & u32(0xff))
+	dst << u8((v >> 8) & u32(0xff))
+	dst << u8(v & u32(0xff))
+}
+
+fn append_i64_be(mut dst []u8, v i64) {
+	u := u64(v)
+	dst << u8((u >> 56) & u64(0xff))
+	dst << u8((u >> 48) & u64(0xff))
+	dst << u8((u >> 40) & u64(0xff))
+	dst << u8((u >> 32) & u64(0xff))
+	dst << u8((u >> 24) & u64(0xff))
+	dst << u8((u >> 16) & u64(0xff))
+	dst << u8((u >> 8) & u64(0xff))
+	dst << u8(u & u64(0xff))
+}
+
+fn append_len_str(mut dst []u8, s string) {
+	append_u32_be(mut dst, u32(s.len))
+	for i := 0; i < s.len; i++ {
+		dst << s[i]
+	}
+}
+
+fn append_len_bytes(mut dst []u8, b []u8) {
+	append_u32_be(mut dst, u32(b.len))
+	for i := 0; i < b.len; i++ {
+		dst << b[i]
+	}
+}
+
 // canonical_payload returns deterministic caller-owned length-prefixed bytes covered by e.signature.
 pub fn (e AttestationEvidence) canonical_payload() ![]u8 {
 	e.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut idx := []int{cap: e.measurements.len}
+	unsafe { idx.flags.set(.noslices) }
+	defer {
+		unsafe { idx.free() }
+	}
+	for i := 0; i < e.measurements.len; i++ {
+		idx << i
+	}
+	for i := 1; i < idx.len; i++ {
+		key := idx[i]
+		mut j := i - 1
+		for j >= 0 && e.measurements[idx[j]].register_name > e.measurements[key].register_name {
+			idx[j + 1] = idx[j]
+			j--
+		}
+		idx[j + 1] = key
+	}
+	tag := 'security.attestation.evidence.v1'
+	mut total := tag.len + 1 + 4
+	for i := 0; i < idx.len; i++ {
+		m := e.measurements[idx[i]]
+		total += 4 + m.register_name.len + 1 + 4 + m.digest_bytes.len
+	}
+	total += 4 + e.nonce.len + 32 + 8 + 4 + e.endorsement_id.len
+	mut out := []u8{cap: total}
+	unsafe { out.flags.set(.noslices) }
+	for i := 0; i < tag.len; i++ {
+		out << tag[i]
+	}
+	out << u8(e.platform)
+	append_u32_be(mut out, u32(idx.len))
+	for i := 0; i < idx.len; i++ {
+		m := e.measurements[idx[i]]
+		append_len_str(mut out, m.register_name)
+		out << u8(m.alg)
+		append_len_bytes(mut out, m.digest_bytes)
+	}
+	append_len_bytes(mut out, e.nonce)
+	dig := e.session_binding.bytes()
+	for i := 0; i < 32; i++ {
+		out << dig[i]
+	}
+	append_i64_be(mut out, e.issued_at_unix)
+	append_len_str(mut out, e.endorsement_id)
+	return out
 }
 
 // TrustedEndorsementRoot is a verifier-owned trust anchor used to verify Endorsement.issuer_signature.
@@ -160,7 +237,23 @@ pub fn (en Endorsement) validate() ! {
 // canonical_payload returns deterministic caller-owned bytes signed by the TrustedEndorsementRoot.
 pub fn (en Endorsement) canonical_payload() ![]u8 {
 	en.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	tag := 'security.attestation.endorsement.v1'
+	total := tag.len + 4 + en.id.len + 4 + en.root_id.len + 4 + en.issuer.len + 1 + 1 + 4 +
+		en.public_key.len + 8 + 8
+	mut out := []u8{cap: total}
+	unsafe { out.flags.set(.noslices) }
+	for i := 0; i < tag.len; i++ {
+		out << tag[i]
+	}
+	append_len_str(mut out, en.id)
+	append_len_str(mut out, en.root_id)
+	append_len_str(mut out, en.issuer)
+	out << u8(en.platform)
+	out << u8(en.key_algorithm)
+	append_len_bytes(mut out, en.public_key)
+	append_i64_be(mut out, en.valid_from_unix)
+	append_i64_be(mut out, en.valid_until_unix)
+	return out
 }
 
 // ReferenceValues defines versioned expected unique register measurements for a TeePlatform.
@@ -285,6 +378,19 @@ pub fn (mut r AttestationResult) destroy() {
 	r = AttestationResult{}
 }
 
+fn make_appraisal_result(verdict AppraisalVerdict, policy_version string, platform TeePlatform, matched int, total int, detail string) AttestationResult {
+	return AttestationResult{
+		verdict:                    verdict
+		policy_version:             policy_version.clone()
+		platform:                   platform
+		matched_measurements:       matched
+		total_expected:             total
+		detail:                     detail.clone()
+		protects_all_side_channels: false
+		initialized:                true
+	}
+}
+
 // appraise verifies endorsement chain against policy.endorsement_roots using root_provider,
 // checks verifier-owned revocation, freshness/future skew, nonce/session binding, evidence
 // signature using evidence_provider, and unique ReferenceValues registers.
@@ -309,5 +415,127 @@ pub fn appraise(evidence AttestationEvidence, endorsements []Endorsement, refs R
 	if !root_provider.is_valid() || !evidence_provider.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized signature provider')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	total_exp := refs.expected.len
+	mut platform_allowed := false
+	for pl in policy.allowed_platforms {
+		if pl == evidence.platform {
+			platform_allowed = true
+			break
+		}
+	}
+	if !platform_allowed || evidence.platform != refs.platform {
+		return make_appraisal_result(.untrusted, policy.policy_version, evidence.platform,
+			0, total_exp, 'platform not allowed or reference mismatch')
+	}
+	if !primitives.constant_time_equal(evidence.nonce, policy.expected_nonce)
+		|| !evidence.session_binding.equal(policy.expected_session) {
+		return make_appraisal_result(.nonce_mismatch, policy.policy_version, evidence.platform,
+			0, total_exp, 'nonce or session binding mismatch')
+	}
+	now_ts := policy.clock.now_wall()!
+	now := now_ts.unix_seconds()
+	if evidence.issued_at_unix > now
+		&& (evidence.issued_at_unix - now) > policy.max_future_skew_sec {
+		return make_appraisal_result(.future_timestamp, policy.policy_version, evidence.platform,
+			0, total_exp, 'evidence issued_at exceeds max_future_skew_sec')
+	}
+	if now > evidence.issued_at_unix && (now - evidence.issued_at_unix) > policy.max_age_sec {
+		return make_appraisal_result(.stale, policy.policy_version, evidence.platform,
+			0, total_exp, 'evidence exceeded max_age_sec')
+	}
+	mut en_idx := -1
+	for i := 0; i < endorsements.len; i++ {
+		if endorsements[i].id == evidence.endorsement_id {
+			en_idx = i
+			break
+		}
+	}
+	if en_idx < 0 {
+		return make_appraisal_result(.unknown, policy.policy_version, evidence.platform,
+			0, total_exp, 'endorsement not found')
+	}
+	en := endorsements[en_idx]
+	for rev_id in policy.revoked_endorsement_ids {
+		if rev_id == en.id {
+			return make_appraisal_result(.endorsement_invalid, policy.policy_version,
+				evidence.platform, 0, total_exp, 'endorsement is revoked')
+		}
+	}
+	if en.platform != evidence.platform || now < en.valid_from_unix
+		|| now >= en.valid_until_unix {
+		return make_appraisal_result(.endorsement_invalid, policy.policy_version, evidence.platform,
+			0, total_exp, 'endorsement platform or validity window invalid')
+	}
+	mut root_idx := -1
+	for i := 0; i < policy.endorsement_roots.len; i++ {
+		if policy.endorsement_roots[i].id == en.root_id {
+			root_idx = i
+			break
+		}
+	}
+	if root_idx < 0 {
+		return make_appraisal_result(.unknown, policy.policy_version, evidence.platform,
+			0, total_exp, 'trusted endorsement root not found')
+	}
+	root := policy.endorsement_roots[root_idx]
+	if root.platform != en.platform || root.issuer != en.issuer
+		|| root_provider.algorithm() != root.algorithm {
+		return make_appraisal_result(.endorsement_invalid, policy.policy_version, evidence.platform,
+			0, total_exp, 'endorsement root binding mismatch')
+	}
+	mut en_payload := en.canonical_payload()!
+	defer {
+		unsafe { en_payload.free() }
+	}
+	root_provider.verify(root.public_key, en_payload, en.issuer_signature) or {
+		errors.destroy_error(err)
+		return make_appraisal_result(.endorsement_invalid, policy.policy_version, evidence.platform,
+			0, total_exp, 'endorsement issuer signature verification failed')
+	}
+	if evidence_provider.algorithm() != en.key_algorithm {
+		return make_appraisal_result(.endorsement_invalid, policy.policy_version, evidence.platform,
+			0, total_exp, 'evidence provider algorithm mismatch')
+	}
+	mut ev_payload := evidence.canonical_payload()!
+	defer {
+		unsafe { ev_payload.free() }
+	}
+	evidence_provider.verify(en.public_key, ev_payload, evidence.signature) or {
+		errors.destroy_error(err)
+		return make_appraisal_result(.untrusted, policy.policy_version, evidence.platform,
+			0, total_exp, 'evidence signature verification failed')
+	}
+	mut matched := 0
+	mut missing := false
+	mut mismatch := false
+	for i := 0; i < refs.expected.len; i++ {
+		exp := refs.expected[i]
+		mut got_idx := -1
+		for j := 0; j < evidence.measurements.len; j++ {
+			if evidence.measurements[j].register_name == exp.register_name {
+				got_idx = j
+				break
+			}
+		}
+		if got_idx < 0 {
+			missing = true
+			continue
+		}
+		got := evidence.measurements[got_idx]
+		if got.alg != exp.alg || !primitives.constant_time_equal(got.digest_bytes, exp.digest_bytes) {
+			mismatch = true
+			continue
+		}
+		matched++
+	}
+	if mismatch {
+		return make_appraisal_result(.untrusted, policy.policy_version, evidence.platform,
+			matched, total_exp, 'measurement digest or algorithm mismatch')
+	}
+	if missing {
+		return make_appraisal_result(.unknown, policy.policy_version, evidence.platform,
+			matched, total_exp, 'expected measurement register missing')
+	}
+	return make_appraisal_result(.trusted, policy.policy_version, evidence.platform, matched,
+		total_exp, 'attestation trusted')
 }

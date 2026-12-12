@@ -315,6 +315,10 @@ mut:
 	initialized bool
 }
 
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
 // new_sandbox validates cfg and provider capability to enforce limits, mounts, egress, and hostcalls (zero native fallback).
 pub fn new_sandbox(cfg SandboxConfig, provider IsolationProviderRef) !Sandbox {
 	cfg.validate()!
@@ -331,12 +335,77 @@ pub fn new_sandbox(cfg SandboxConfig, provider IsolationProviderRef) !Sandbox {
 	if provider.backend != cfg.backend || !provider.supports_policy_fn(provider.self, eff) {
 		return errors.new_literal(err_provider_incapable, .unsupported, 'isolation provider cannot enforce backend or effective policy')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mounts_copy := []MountRule{cap: cfg.mounts.len}
+	unsafe { mounts_copy.flags.set(.noslices) }
+	for mr in cfg.mounts {
+		mounts_copy << MountRule{
+			host_path:  clone_str(mr.host_path)
+			guest_path: clone_str(mr.guest_path)
+			mode:       mr.mode
+		}
+	}
+	mut egress_copy := []capabilities.EgressRule{cap: cfg.egress.allowed.len}
+	unsafe { egress_copy.flags.set(.noslices) }
+	for er in cfg.egress.allowed {
+		egress_copy << capabilities.EgressRule{
+			scheme: clone_str(er.scheme)
+			host:   clone_str(er.host)
+			port:   er.port
+		}
+	}
+	mut calls_copy := []string{cap: cfg.hostcalls.allowed_calls.len}
+	unsafe { calls_copy.flags.set(.noslices) }
+	for hc in cfg.hostcalls.allowed_calls {
+		calls_copy << clone_str(hc)
+	}
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	return Sandbox{
+		mtx:         mtx
+		cfg:         SandboxConfig{
+			backend:          cfg.backend
+			limits:           cfg.limits
+			mounts:           mounts_copy
+			egress:           EgressPolicy{
+				mode:    cfg.egress.mode
+				allowed: egress_copy
+			}
+			hostcalls:        HostCallPolicy{
+				allowed_calls: calls_copy
+			}
+			tcb_boundary:     clone_str(cfg.tcb_boundary)
+			enforcement_mode: cfg.enforcement_mode
+		}
+		provider:    provider
+		initialized: true
+	}
 }
 
 // is_valid reports whether s is initialized.
 pub fn (s &Sandbox) is_valid() bool {
 	return s.initialized && s.mtx != unsafe { nil }
+}
+
+fn map_ctx_check(ctx &bctx.Context) ! {
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_timeout, .timeout, 'sandbox execution deadline exceeded')
+		}
+		return errors.new_literal(err_canceled, .canceled, 'sandbox execution canceled')
+	}
+}
+
+fn mount_allowed(allowed []MountRule, req MountRule) bool {
+	for am in allowed {
+		if security.path_contains(am.host_path, req.host_path)
+			&& security.path_contains(am.guest_path, req.guest_path)
+			&& !(am.mode == .read_only && req.mode == .read_write) {
+			return true
+		}
+	}
+	return false
 }
 
 // run checks ctx cancellation/deadline, verifies artifact_bytes against manifest.artifact_digest, enforces
@@ -348,12 +417,88 @@ pub fn (mut s Sandbox) run(mut ctx bctx.Context, manifest PluginManifest, artifa
 	if !ctx.is_initialized() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
 	}
+	map_ctx_check(&ctx)!
 	manifest.validate()!
+	if manifest.required_backend != s.cfg.backend {
+		return errors.new_literal(err_provider_incapable, .unsupported, 'manifest required_backend does not match sandbox backend')
+	}
 	if artifact_bytes.len == 0 || !inspect.sha256_bytes(artifact_bytes).equal(manifest.artifact_digest) {
 		return errors.new_literal(err_invalid_manifest, .invalid_input, 'artifact digest does not match plugin manifest')
 	}
-	_ = input
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	for hc in manifest.requested_hostcalls {
+		if hc !in s.cfg.hostcalls.allowed_calls {
+			return errors.new_literal(err_hostcall_denied, .conflict, 'requested hostcall not in allowlist')
+		}
+	}
+	for rm in manifest.requested_mounts {
+		if !mount_allowed(s.cfg.mounts, rm) {
+			return errors.new_literal(err_mount_denied, .conflict, 'requested mount denied by sandbox policy')
+		}
+	}
+	if manifest.needs_network && s.cfg.egress.mode == .deny_all {
+		return errors.new_literal(err_egress_denied, .conflict, 'network access denied under deny_all egress policy')
+	}
+	if s.cfg.limits.max_output_bytes > u64(0x7fffffff) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_output_bytes exceeds addressable buffer size')
+	}
+	mut has_deadline := false
+	mut deadline_ns := u64(0)
+	if dl := ctx.deadline_ns() {
+		has_deadline = true
+		deadline_ns = dl
+	}
+	eff_egress := if manifest.needs_network {
+		s.cfg.egress
+	} else {
+		EgressPolicy{
+			mode:    .deny_all
+			allowed: []capabilities.EgressRule{}
+		}
+	}
+	eff := EffectiveSandboxPolicy{
+		limits:           s.cfg.limits
+		mounts:           manifest.requested_mounts
+		egress:           eff_egress
+		hostcalls:        HostCallPolicy{
+			allowed_calls: manifest.requested_hostcalls
+		}
+		artifact_digest:  manifest.artifact_digest
+		has_deadline:     has_deadline
+		deadline_mono_ns: deadline_ns
+	}
+	out_cap := int(s.cfg.limits.max_output_bytes)
+	mut scratch := []u8{len: out_cap, cap: out_cap}
+	defer {
+		unsafe { scratch.free() }
+	}
+	s.mtx.lock()
+	defer {
+		s.mtx.unlock()
+	}
+	res := s.provider.run_fn(s.provider.self, mut ctx, manifest, artifact_bytes, eff,
+		input, mut scratch)!
+	map_ctx_check(&ctx)!
+	if res.outcome == .unset {
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'provider returned unset outcome')
+	}
+	if res.output_len < 0 || res.output_len > scratch.len {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'provider output length exceeds max_output_bytes')
+	}
+	mut out := []u8{len: res.output_len, cap: res.output_len}
+	for i := 0; i < res.output_len; i++ {
+		out[i] = scratch[i]
+	}
+	return ExitReport{
+		outcome:           res.outcome
+		exit_code:         res.exit_code
+		output:            out
+		wall_elapsed_ms:   res.wall_elapsed_ms
+		memory_peak_bytes: res.memory_peak_bytes
+		fuel_consumed:     res.fuel_consumed
+		enforced_by_os:    s.provider.enforces_os_isolation
+		tcb_boundary:      clone_str(s.cfg.tcb_boundary)
+		initialized:       true
+	}
 }
 
 // destroy releases owned policy slices and mutex idempotently under -gc none.

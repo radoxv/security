@@ -181,8 +181,32 @@ pub fn capability_id_from_u64(hi u64, lo u64) !CapabilityId {
 
 // parse_capability_id parses a 32-character lowercase hexadecimal CapabilityId fail-closed.
 pub fn parse_capability_id(hex string) !CapabilityId {
-	_ = hex
-	return errors.new_literal(err_invalid_input, .unsupported, 'not implemented')
+	if hex.len != 32 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'capability id must be 32 lowercase hex chars')
+	}
+	mut hi := u64(0)
+	mut lo := u64(0)
+	for i := 0; i < 16; i++ {
+		n := parse_lower_hex_nibble(hex[i])
+		if n < 0 {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid hex character in capability id')
+		}
+		hi = (hi << 4) | u64(n)
+	}
+	for i := 16; i < 32; i++ {
+		n := parse_lower_hex_nibble(hex[i])
+		if n < 0 {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid hex character in capability id')
+		}
+		lo = (lo << 4) | u64(n)
+	}
+	if hi == 0 && lo == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'capability id cannot be zero')
+	}
+	return CapabilityId{
+		hi: hi
+		lo: lo
+	}
 }
 
 // is_valid reports whether id is non-zero.
@@ -203,7 +227,15 @@ pub fn (id CapabilityId) format_hex_into(mut dst []u8) !int {
 	if dst.len < 32 {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 32 bytes')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	for i := 0; i < 16; i++ {
+		shift := u64((15 - i) * 4)
+		dst[i] = lower_hex_digit(u8((id.hi >> shift) & 0x0f))
+	}
+	for i := 0; i < 16; i++ {
+		shift := u64((15 - i) * 4)
+		dst[16 + i] = lower_hex_digit(u8((id.lo >> shift) & 0x0f))
+	}
+	return 32
 }
 
 // hex returns a caller-owned 32-character lowercase hex string.
@@ -211,7 +243,12 @@ pub fn (id CapabilityId) hex() !string {
 	if !id.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized capability id')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut buf := []u8{len: 32, cap: 32}
+	defer {
+		unsafe { buf.free() }
+	}
+	id.format_hex_into(mut buf)!
+	return buf.bytestr()
 }
 
 // Decision captures an auditable authorization verdict with reason and policy metadata.
@@ -350,7 +387,23 @@ mut:
 // new_audit_log constructs an empty validated AuditLog.
 pub fn new_audit_log(cfg AuditConfig) !AuditLog {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	init_cap := if cfg.max_entries < 64 { cfg.max_entries } else { 64 }
+	mut entries := []AuditEntry{cap: init_cap}
+	unsafe { entries.flags.set(.noslices) }
+	return AuditLog{
+		mtx:                  mtx
+		max_entries:          cfg.max_entries
+		max_identifier_bytes: cfg.max_identifier_bytes
+		max_detail_bytes:     cfg.max_detail_bytes
+		redactor:             cfg.redactor
+		clk:                  cfg.clock
+		entries:              entries
+		head:                 audit_genesis_digest()
+		initialized:          true
+		closed:               false
+	}
 }
 
 // is_valid reports whether l is initialized and not closed.
@@ -367,7 +420,63 @@ pub fn (mut l AuditLog) append(ev AuditEventInput) !u64 {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audit log')
 	}
 	ev.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if ev.category.len > l.max_identifier_bytes || ev.actor_subject.len > l.max_identifier_bytes
+		|| ev.tenant_id.len > l.max_identifier_bytes || ev.action.len > l.max_identifier_bytes
+		|| ev.resource.len > l.max_identifier_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'audit identifier exceeds max_identifier_bytes')
+	}
+	l.mtx.lock()
+	defer {
+		l.mtx.unlock()
+	}
+	if l.closed {
+		return errors.new_literal(err_closed, .closed, 'audit log is closed')
+	}
+	if l.entries.len >= l.max_entries {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'audit log capacity exceeded')
+	}
+	sanitized_detail, was_redacted := l.redactor.sanitize_text(ev.detail, l.max_detail_bytes,
+		.reject) or {
+		cat := errors.category_of(err)
+		errors.destroy_error(err)
+		if cat == .limit_exceeded {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'audit detail exceeds max_detail_bytes')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'audit detail rejected by redactor')
+	}
+	mut owned_ok := false
+	defer {
+		if !owned_ok && sanitized_detail.len > 0 {
+			unsafe { sanitized_detail.free() }
+		}
+	}
+	ts := l.clk.now_wall() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_uninitialized, .unavailable, 'audit clock failed')
+	}
+	seq := u64(l.entries.len + 1)
+	prev := l.head
+	digest := compute_audit_entry_digest(seq, ts, ev.severity, ev.category, ev.actor_subject,
+		ev.tenant_id, ev.action, ev.resource, ev.outcome, sanitized_detail, prev)
+	entry := AuditEntry{
+		seq:             seq
+		timestamp:       ts
+		severity:        ev.severity
+		category:        clone_str(ev.category)
+		actor_subject:   clone_str(ev.actor_subject)
+		tenant_id:       clone_str(ev.tenant_id)
+		action:          clone_str(ev.action)
+		resource:        clone_str(ev.resource)
+		outcome:         ev.outcome
+		detail:          sanitized_detail
+		detail_redacted: was_redacted
+		prev_digest:     prev
+		entry_digest:    digest
+	}
+	l.entries << entry
+	l.head = digest
+	owned_ok = true
+	return seq
 }
 
 // len returns the number of stored entries under lock (0 if uninitialized/closed).
@@ -404,16 +513,49 @@ pub fn (mut l AuditLog) entry_at(idx int) !AuditEntry {
 	defer {
 		l.mtx.unlock()
 	}
+	if l.closed {
+		return errors.new_literal(err_closed, .closed, 'audit log is closed')
+	}
 	if idx < 0 || idx >= l.entries.len {
 		return errors.new_literal(err_out_of_bounds, .invalid_input, 'audit entry index out of bounds')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	e := l.entries[idx]
+	return AuditEntry{
+		seq:             e.seq
+		timestamp:       e.timestamp
+		severity:        e.severity
+		category:        clone_str(e.category)
+		actor_subject:   clone_str(e.actor_subject)
+		tenant_id:       clone_str(e.tenant_id)
+		action:          clone_str(e.action)
+		resource:        clone_str(e.resource)
+		outcome:         e.outcome
+		detail:          clone_str(e.detail)
+		detail_redacted: e.detail_redacted
+		prev_digest:     e.prev_digest
+		entry_digest:    e.entry_digest
+	}
 }
 
 // verify_entries independently verifies a slice of AuditEntry records from genesis, failing with err_audit_tampered on any mismatch.
 pub fn verify_entries(entries []AuditEntry) ! {
-	_ = entries
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut expected_prev := audit_genesis_digest()
+	for i := 0; i < entries.len; i++ {
+		e := entries[i]
+		expected_seq := u64(i + 1)
+		if e.seq != expected_seq || e.severity == .unset || e.outcome == .unset
+			|| !e.prev_digest.is_valid() || !e.entry_digest.is_valid()
+			|| !e.prev_digest.equal(expected_prev) {
+			return errors.new_literal(err_audit_tampered, .corrupt, 'audit log chain tampered')
+		}
+		expected_digest := compute_audit_entry_digest(e.seq, e.timestamp, e.severity,
+			e.category, e.actor_subject, e.tenant_id, e.action, e.resource, e.outcome, e.detail,
+			e.prev_digest)
+		if !e.entry_digest.equal(expected_digest) {
+			return errors.new_literal(err_audit_tampered, .corrupt, 'audit log digest mismatch')
+		}
+		expected_prev = e.entry_digest
+	}
 }
 
 // verify_chain recomputes every length-prefixed hash link under lock, failing with err_audit_tampered if corrupt.
@@ -424,7 +566,14 @@ pub fn (mut l AuditLog) verify_chain() ! {
 	if !l.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized audit log')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	l.mtx.lock()
+	defer {
+		l.mtx.unlock()
+	}
+	if l.closed {
+		return errors.new_literal(err_closed, .closed, 'audit log is closed')
+	}
+	verify_entries(l.entries)!
 }
 
 // destroy releases all entries and the mutex idempotently under -gc none.
@@ -450,6 +599,94 @@ pub fn (mut l AuditLog) destroy() {
 
 fn clone_str(s string) string {
 	return if s == '' { '' } else { s.clone() }
+}
+
+fn parse_lower_hex_nibble(b u8) int {
+	if b >= `0` && b <= `9` {
+		return int(b - `0`)
+	}
+	if b >= `a` && b <= `f` {
+		return int(b - `a`) + 10
+	}
+	return -1
+}
+
+fn lower_hex_digit(n u8) u8 {
+	return if n < 10 { `0` + n } else { `a` + (n - 10) }
+}
+
+fn audit_genesis_digest() inspect.Digest {
+	genesis_bytes := 'security.audit.genesis.v1'.bytes()
+	d := inspect.sha256_bytes(genesis_bytes)
+	unsafe { genesis_bytes.free() }
+	return d
+}
+
+fn write_be_u32(mut buf []u8, pos int, v u32) {
+	buf[pos] = u8(v >> 24)
+	buf[pos + 1] = u8(v >> 16)
+	buf[pos + 2] = u8(v >> 8)
+	buf[pos + 3] = u8(v)
+}
+
+fn write_be_u64(mut buf []u8, pos int, v u64) {
+	buf[pos] = u8(v >> 56)
+	buf[pos + 1] = u8(v >> 48)
+	buf[pos + 2] = u8(v >> 40)
+	buf[pos + 3] = u8(v >> 32)
+	buf[pos + 4] = u8(v >> 24)
+	buf[pos + 5] = u8(v >> 16)
+	buf[pos + 6] = u8(v >> 8)
+	buf[pos + 7] = u8(v)
+}
+
+fn write_len_prefixed_str(mut buf []u8, pos int, s string) int {
+	write_be_u32(mut buf, pos, u32(s.len))
+	mut p := pos + 4
+	for i := 0; i < s.len; i++ {
+		buf[p + i] = s[i]
+	}
+	return p + s.len
+}
+
+fn compute_audit_entry_digest(seq u64, ts clock.Timestamp, severity AuditSeverity, category string, actor_subject string, tenant_id string, action string, resource string, outcome DecisionEffect, detail string, prev_digest inspect.Digest) inspect.Digest {
+	domain := 'security.audit.v1'
+	total_len := domain.len + 32 + 8 + 8 + 4 + 4 + 1 + 1 + 24 + category.len + actor_subject.len +
+		tenant_id.len + action.len + resource.len + detail.len
+	mut buf := []u8{len: total_len, cap: total_len}
+	defer {
+		unsafe { buf.free() }
+	}
+	mut pos := 0
+	for i := 0; i < domain.len; i++ {
+		buf[pos + i] = domain[i]
+	}
+	pos += domain.len
+	prev_bytes := prev_digest.bytes()
+	for i := 0; i < 32; i++ {
+		buf[pos + i] = prev_bytes[i]
+	}
+	pos += 32
+	write_be_u64(mut buf, pos, seq)
+	pos += 8
+	write_be_u64(mut buf, pos, u64(ts.unix_seconds()))
+	pos += 8
+	write_be_u32(mut buf, pos, u32(i32(ts.nanoseconds())))
+	pos += 4
+	write_be_u32(mut buf, pos, u32(i32(ts.offset_minutes())))
+	pos += 4
+	buf[pos] = u8(severity)
+	pos++
+	buf[pos] = u8(outcome)
+	pos++
+	pos = write_len_prefixed_str(mut buf, pos, category)
+	pos = write_len_prefixed_str(mut buf, pos, actor_subject)
+	pos = write_len_prefixed_str(mut buf, pos, tenant_id)
+	pos = write_len_prefixed_str(mut buf, pos, action)
+	pos = write_len_prefixed_str(mut buf, pos, resource)
+	pos = write_len_prefixed_str(mut buf, pos, detail)
+	_ = pos
+	return inspect.sha256_bytes(buf)
 }
 
 fn is_safe_identifier(s string) bool {

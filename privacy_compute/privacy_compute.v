@@ -25,8 +25,10 @@ pub const err_canceled = 121408
 pub const err_limit_exceeded = 121409
 pub const err_kat_failed = 121410
 
-// Fixed-point nano-unit scale (1e-9) for conservative ceiling-rounded budget accounting.
+// Fixed-point scales: nano-units (1e-9) for epsilon, atto-units (1e-18) for delta (< 1.0)
+// so standard DP delta ceilings down to 1e-18 (e.g. 1e-12) are represented conservatively without rounding up.
 pub const budget_nano_scale = u64(1_000_000_000)
+pub const budget_delta_atto_scale = u64(1_000_000_000_000_000_000)
 pub const max_budget_epsilon = f64(1_000_000.0)
 
 // PrivacyMechanism selects the privacy-preserving computation paradigm. Zero value .unset fails closed.
@@ -94,6 +96,15 @@ pub fn (e EncryptedValue) validate() ! {
 	}
 }
 
+fn clone_bytes(src []u8) []u8 {
+	mut out := []u8{len: src.len, cap: src.len}
+	unsafe { out.flags.set(.noslices) }
+	for i := 0; i < src.len; i++ {
+		out[i] = src[i]
+	}
+	return out
+}
+
 // new_encrypted_value constructs an owned deep-cloned EncryptedValue after validating bounds.
 pub fn new_encrypted_value(provider_id string, parameter_digest inspect.Digest, format_tag string, ciphertext []u8, max_bytes int) !EncryptedValue {
 	if max_bytes <= 0 {
@@ -109,13 +120,25 @@ pub fn new_encrypted_value(provider_id string, parameter_digest inspect.Digest, 
 		ciphertext:       ciphertext
 	}
 	probe.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return EncryptedValue{
+		provider_id:      provider_id.clone()
+		parameter_digest: parameter_digest
+		format_tag:       format_tag.clone()
+		ciphertext:       clone_bytes(ciphertext)
+		owned:            true
+	}
 }
 
 // clone returns an independent owned copy of e.
 pub fn (e &EncryptedValue) clone() !EncryptedValue {
 	e.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return EncryptedValue{
+		provider_id:      e.provider_id.clone()
+		parameter_digest: e.parameter_digest
+		format_tag:       e.format_tag.clone()
+		ciphertext:       clone_bytes(e.ciphertext)
+		owned:            true
+	}
 }
 
 // destroy releases owned strings and ciphertext bytes idempotently under -gc none.
@@ -144,7 +167,8 @@ pub:
 	max_delta   f64
 }
 
-// validate rejects NaN/Inf, max_epsilon outside (0, max_budget_epsilon], or max_delta outside [0, 1).
+// validate rejects NaN/Inf, max_epsilon outside (0, max_budget_epsilon], max_delta outside [0, 1),
+// or positive ceilings smaller than the representable precision floor (1e-9 for epsilon, 1e-18 for delta).
 pub fn (c PrivacyBudgetConfig) validate() ! {
 	if !math.is_finite(c.max_epsilon) || !math.is_finite(c.max_delta) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'privacy budget bounds must be finite')
@@ -152,6 +176,12 @@ pub fn (c PrivacyBudgetConfig) validate() ! {
 	if c.max_epsilon <= 0.0 || c.max_epsilon > max_budget_epsilon || c.max_delta < 0.0
 		|| c.max_delta >= 1.0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid privacy budget ceilings')
+	}
+	if math.floor(c.max_epsilon * f64(budget_nano_scale)) < 1.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_epsilon below 1e-9 precision floor')
+	}
+	if c.max_delta > 0.0 && math.floor(c.max_delta * f64(budget_delta_atto_scale)) < 1.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'positive max_delta below 1e-18 precision floor')
 	}
 }
 
@@ -189,10 +219,61 @@ mut:
 	initialized  bool
 }
 
+fn to_eps_nano_ceil(x f64) !u64 {
+	if x <= 0.0 {
+		return u64(0)
+	}
+	if x > max_budget_epsilon {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'epsilon spend exceeds max budget ceiling')
+	}
+	scaled := math.ceil(x * f64(budget_nano_scale))
+	if !math.is_finite(scaled) || scaled > f64(max_budget_epsilon * f64(budget_nano_scale)) {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'epsilon spend exceeds representable ceiling')
+	}
+	return if scaled < 1.0 { u64(1) } else { u64(scaled) }
+}
+
+fn to_del_atto_ceil(x f64) !u64 {
+	if x <= 0.0 {
+		return u64(0)
+	}
+	if x >= 1.0 {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'delta spend exceeds maximum bound')
+	}
+	scaled := math.ceil(x * f64(budget_delta_atto_scale))
+	if !math.is_finite(scaled) || scaled >= f64(budget_delta_atto_scale) {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'delta spend exceeds maximum bound')
+	}
+	return if scaled < 1.0 { u64(1) } else { u64(scaled) }
+}
+
+fn to_eps_nano_floor(x f64) u64 {
+	if x <= 0.0 {
+		return u64(0)
+	}
+	scaled := math.floor(x * f64(budget_nano_scale))
+	return if scaled < 0.0 { u64(0) } else { u64(scaled) }
+}
+
+fn to_del_atto_floor(x f64) u64 {
+	if x <= 0.0 {
+		return u64(0)
+	}
+	scaled := math.floor(x * f64(budget_delta_atto_scale))
+	return if scaled < 0.0 { u64(0) } else { u64(scaled) }
+}
+
 // new_privacy_budget constructs an initialized PrivacyBudget with zero spent budget.
 pub fn new_privacy_budget(cfg PrivacyBudgetConfig) !PrivacyBudget {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return PrivacyBudget{
+		mtx:          sync.new_mutex()
+		max_eps_nano: to_eps_nano_floor(cfg.max_epsilon)
+		max_del_nano: to_del_atto_floor(cfg.max_delta)
+		spent_eps_n:  0
+		spent_del_n:  0
+		initialized:  true
+	}
 }
 
 // is_valid reports whether b is initialized.
@@ -211,7 +292,20 @@ pub fn (mut b PrivacyBudget) spend_sequential(epsilon f64, delta f64) ! {
 	if epsilon < 0.0 || delta < 0.0 || (epsilon == 0.0 && delta == 0.0) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid privacy spend amounts')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	ne := to_eps_nano_ceil(epsilon)!
+	nd := to_del_atto_ceil(delta)!
+	b.mtx.lock()
+	defer {
+		b.mtx.unlock()
+	}
+	if ne > b.max_eps_nano || b.spent_eps_n > b.max_eps_nano - ne {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'epsilon privacy budget exhausted')
+	}
+	if nd > b.max_del_nano || b.spent_del_n > b.max_del_nano - nd {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'delta privacy budget exhausted')
+	}
+	b.spent_eps_n += ne
+	b.spent_del_n += nd
 }
 
 // spend_parallel_batch validates unique partition_ids and atomically charges (max_i eps_i, max_i delta_i) sequentially.
@@ -222,6 +316,8 @@ pub fn (mut b PrivacyBudget) spend_parallel_batch(partitions []DisjointPartition
 	if partitions.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'empty parallel batch')
 	}
+	mut max_ne := u64(0)
+	mut max_nd := u64(0)
 	for i := 0; i < partitions.len; i++ {
 		partitions[i].validate()!
 		for j := i + 1; j < partitions.len; j++ {
@@ -229,8 +325,27 @@ pub fn (mut b PrivacyBudget) spend_parallel_batch(partitions []DisjointPartition
 				return errors.new_literal(err_invalid_input, .invalid_input, 'duplicate partition_id in parallel batch')
 			}
 		}
+		ne := to_eps_nano_ceil(partitions[i].epsilon)!
+		nd := to_del_atto_ceil(partitions[i].delta)!
+		if ne > max_ne {
+			max_ne = ne
+		}
+		if nd > max_nd {
+			max_nd = nd
+		}
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	b.mtx.lock()
+	defer {
+		b.mtx.unlock()
+	}
+	if max_ne > b.max_eps_nano || b.spent_eps_n > b.max_eps_nano - max_ne {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'epsilon privacy budget exhausted')
+	}
+	if max_nd > b.max_del_nano || b.spent_del_n > b.max_del_nano - max_nd {
+		return errors.new_literal(err_budget_exhausted, .limit_exceeded, 'delta privacy budget exhausted')
+	}
+	b.spent_eps_n += max_ne
+	b.spent_del_n += max_nd
 }
 
 // spent_epsilon returns cumulative spent epsilon under lock.
@@ -250,7 +365,7 @@ pub fn (mut b PrivacyBudget) spent_delta() f64 {
 		return 0.0
 	}
 	b.mtx.lock()
-	v := f64(b.spent_del_n) / f64(budget_nano_scale)
+	v := f64(b.spent_del_n) / f64(budget_delta_atto_scale)
 	b.mtx.unlock()
 	return v
 }
@@ -274,7 +389,7 @@ pub fn (mut b PrivacyBudget) remaining_delta() f64 {
 	b.mtx.lock()
 	rem := if b.max_del_nano > b.spent_del_n { b.max_del_nano - b.spent_del_n } else { u64(0) }
 	b.mtx.unlock()
-	return f64(rem) / f64(budget_nano_scale)
+	return f64(rem) / f64(budget_delta_atto_scale)
 }
 
 // is_exhausted reports under lock whether epsilon (or positive delta ceiling) has been exhausted.
@@ -316,9 +431,46 @@ pub fn compute_accuracy_report(reference []f64, noisy []f64) !AccuracyReport {
 	if reference.len == 0 || reference.len != noisy.len {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'reference and noisy slices must be non-empty and equal length')
 	}
-	_ = kernels.NanPolicy.reject
-	_ = stats.err_nan_or_inf
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	for i := 0; i < reference.len; i++ {
+		if !math.is_finite(reference[i]) || !math.is_finite(noisy[i]) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite sample in accuracy report')
+		}
+	}
+	mut m_signed := stats.new_moments(kernels.NanPolicy.reject)!
+	mut m_abs := stats.new_moments(kernels.NanPolicy.reject)!
+	mut m_sq := stats.new_moments(kernels.NanPolicy.reject)!
+	for i := 0; i < reference.len; i++ {
+		diff := noisy[i] - reference[i]
+		if !math.is_finite(diff) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite error in accuracy report')
+		}
+		abs_err := math.abs(diff)
+		sq_err := diff * diff
+		if !math.is_finite(sq_err) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite squared error in accuracy report')
+		}
+		m_signed.add(diff) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == stats.err_nan_or_inf {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite error')
+			}
+			return errors.new_literal(err_invalid_input, .invalid_input, 'failed to add signed error')
+		}
+		m_abs.add(abs_err)!
+		m_sq.add(sq_err)!
+	}
+	mae := m_abs.mean()!
+	max_ae := m_abs.max()!
+	mse := m_sq.mean()!
+	bias := m_signed.mean()!
+	return AccuracyReport{
+		sample_count:   u64(reference.len)
+		mean_abs_error: mae
+		max_abs_error:  max_ae
+		rmse:           math.sqrt(mse)
+		bias:           bias
+	}
 }
 
 // PrivacyEvalFn delegates evaluation of operation to an audited external FHE/MPC/DP provider into dst, returning written length.
@@ -394,5 +546,22 @@ pub fn (p PrivacyComputeProvider) evaluate(mut ctx bctx.Context, spec ProtocolSp
 	if input.ciphertext.len > p.ref.max_in_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'encrypted input exceeds max_in_bytes')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	ctx.check() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_canceled, .canceled, 'privacy compute evaluation canceled')
+	}
+	mut scratch := []u8{len: p.ref.max_out_bytes, cap: p.ref.max_out_bytes}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		unsafe { scratch.free() }
+	}
+	n := p.ref.eval_fn(p.ref.self, mut ctx, spec, operation, input.ciphertext, mut scratch)!
+	if n <= 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'provider produced empty output')
+	}
+	if n > p.ref.max_out_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'provider output exceeded max_out_bytes')
+	}
+	return new_encrypted_value(p.ref.provider_id, p.ref.accepted_parameter_digest,
+		p.ref.accepted_format_tag, scratch[..n], p.ref.max_out_bytes)
 }

@@ -42,6 +42,31 @@ mut:
 	initialized bool
 }
 
+fn clone_bytes_noslices(src []u8) []u8 {
+	mut out := []u8{len: src.len, cap: src.len}
+	unsafe { out.flags.set(.noslices) }
+	for i := 0; i < src.len; i++ {
+		out[i] = src[i]
+	}
+	return out
+}
+
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
+fn is_safe_secret_name(name string) bool {
+	if name == '' || name.len > 256 {
+		return false
+	}
+	for i := 0; i < name.len; i++ {
+		if name[i] < 0x20 {
+			return false
+		}
+	}
+	return true
+}
+
 // new_secret_bytes constructs a SecretBytes by cloning raw after enforcing 0 < raw.len <= max_bytes.
 pub fn new_secret_bytes(raw []u8, max_bytes int) !SecretBytes {
 	if max_bytes <= 0 {
@@ -53,7 +78,10 @@ pub fn new_secret_bytes(raw []u8, max_bytes int) !SecretBytes {
 	if raw.len > max_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'secret exceeds max_bytes')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return SecretBytes{
+		data:        clone_bytes_noslices(raw)
+		initialized: true
+	}
 }
 
 // is_valid reports whether s holds initialized secret bytes.
@@ -216,19 +244,81 @@ mut:
 // new_secret_store constructs an in-memory SecretStore.
 pub fn new_secret_store(cfg SecretStoreConfig) !SecretStore {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	mut entries := []SecretEntry{cap: cfg.max_secrets}
+	unsafe { entries.flags.set(.noslices) }
+	return SecretStore{
+		mtx:                     mtx
+		max_secrets:             cfg.max_secrets
+		max_versions_per_secret: cfg.max_versions_per_secret
+		max_secret_bytes:        cfg.max_secret_bytes
+		rollback_policy:         cfg.rollback_policy
+		allowed_tenant:          clone_str(cfg.allowed_tenant)
+		clk:                     cfg.clock
+		redactor:                cfg.redactor
+		has_prov:                false
+		entries:                 entries
+		initialized:             true
+		closed:                  false
+	}
 }
 
 // new_secret_store_with_provider constructs a SecretStore delegating authoritative reads/writes to provider.
 pub fn new_secret_store_with_provider(cfg SecretStoreConfig, provider VaultProviderRef) !SecretStore {
 	cfg.validate()!
 	provider.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	mut entries := []SecretEntry{cap: cfg.max_secrets}
+	unsafe { entries.flags.set(.noslices) }
+	return SecretStore{
+		mtx:                     mtx
+		max_secrets:             cfg.max_secrets
+		max_versions_per_secret: cfg.max_versions_per_secret
+		max_secret_bytes:        cfg.max_secret_bytes
+		rollback_policy:         cfg.rollback_policy
+		allowed_tenant:          clone_str(cfg.allowed_tenant)
+		clk:                     cfg.clock
+		redactor:                cfg.redactor
+		provider:                provider
+		has_prov:                true
+		entries:                 entries
+		initialized:             true
+		closed:                  false
+	}
 }
 
 // is_valid reports whether s is initialized and not closed.
 pub fn (s &SecretStore) is_valid() bool {
 	return s.initialized && !s.closed && s.mtx != unsafe { nil }
+}
+
+fn (s &SecretStore) check_actor_and_name(actor security.Principal, name string) ! {
+	actor.validate()!
+	if actor.tenant_id != s.allowed_tenant {
+		return errors.new_literal(err_access_denied, .conflict, 'principal tenant does not match allowed_tenant')
+	}
+	if !is_safe_secret_name(name) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid secret name')
+	}
+}
+
+fn (s &SecretStore) find_entry_index(name string) int {
+	for i := 0; i < s.entries.len; i++ {
+		if s.entries[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (s &SecretStore) now_ts() clock.Timestamp {
+	ts := s.clk.now_wall() or {
+		errors.destroy_error(err)
+		return clock.Timestamp{}
+	}
+	return ts
 }
 
 // put inserts a new named secret (version 1); fails with err_conflict if name already exists.
@@ -239,10 +329,43 @@ pub fn (mut s SecretStore) put(actor security.Principal, name string, value []u8
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret store')
 	}
-	actor.validate()!
-	_ = name
-	_ = value
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.check_actor_and_name(actor, name)!
+	if value.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'secret value cannot be empty')
+	}
+	if value.len > s.max_secret_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'secret value exceeds max_secret_bytes')
+	}
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	if s.find_entry_index(name) >= 0 {
+		return errors.new_literal(err_conflict, .conflict, 'secret already exists')
+	}
+	if s.entries.len >= s.max_secrets {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_secrets exceeded')
+	}
+	if s.has_prov {
+		s.provider.store_fn(s.provider.self, s.allowed_tenant, name, 0, 1, value) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider store failed')
+		}
+	}
+	mut versions := []SecretVersion{cap: s.max_versions_per_secret}
+	unsafe { versions.flags.set(.noslices) }
+	versions << SecretVersion{
+		version: u64(1)
+		bytes:   clone_bytes_noslices(value)
+	}
+	s.entries << SecretEntry{
+		name:           clone_str(name)
+		active_version: u64(1)
+		next_version:   u64(1)
+		updated_at:     s.now_ts()
+		versions:       versions
+	}
+	return u64(1)
 }
 
 // get returns a single-owner SecretBytes copy of the active version for authorized actor.
@@ -253,9 +376,43 @@ pub fn (mut s SecretStore) get(actor security.Principal, name string) !SecretByt
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret store')
 	}
-	actor.validate()!
-	_ = name
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.check_actor_and_name(actor, name)!
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	idx := s.find_entry_index(name)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'secret not found')
+	}
+	if s.has_prov {
+		mut buf := []u8{len: s.max_secret_bytes, cap: s.max_secret_bytes}
+		unsafe { buf.flags.set(.noslices) }
+		defer {
+			if buf.len > 0 {
+				memory.zeroize_bytes(mut buf)
+			}
+			if buf.cap > 0 {
+				unsafe { buf.free() }
+			}
+		}
+		_, written := s.provider.fetch_fn(s.provider.self, s.allowed_tenant, name, 0, mut
+			buf) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider fetch failed')
+		}
+		if written <= 0 || written > s.max_secret_bytes {
+			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider returned invalid length')
+		}
+		return new_secret_bytes(buf[..written], s.max_secret_bytes)
+	}
+	active_ver := s.entries[idx].active_version
+	for j := 0; j < s.entries[idx].versions.len; j++ {
+		if s.entries[idx].versions[j].version == active_ver {
+			return new_secret_bytes(s.entries[idx].versions[j].bytes, s.max_secret_bytes)
+		}
+	}
+	return errors.new_literal(err_version_not_found, .not_found, 'active secret version not found')
 }
 
 // rotate stores a new version for an existing secret and updates active_version.
@@ -266,10 +423,49 @@ pub fn (mut s SecretStore) rotate(actor security.Principal, name string, new_val
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret store')
 	}
-	actor.validate()!
-	_ = name
-	_ = new_value
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.check_actor_and_name(actor, name)!
+	if new_value.len == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'secret value cannot be empty')
+	}
+	if new_value.len > s.max_secret_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'secret value exceeds max_secret_bytes')
+	}
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	idx := s.find_entry_index(name)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'secret not found')
+	}
+	new_ver := s.entries[idx].next_version + 1
+	if s.has_prov {
+		s.provider.store_fn(s.provider.self, s.allowed_tenant, name, s.entries[idx].active_version,
+			new_ver, new_value) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider rotate failed')
+		}
+	}
+	if s.entries[idx].versions.len >= s.max_versions_per_secret {
+		if s.entries[idx].versions[0].bytes.len > 0 {
+			memory.zeroize_bytes(mut s.entries[idx].versions[0].bytes)
+		}
+		if s.entries[idx].versions[0].bytes.cap > 0 {
+			unsafe { s.entries[idx].versions[0].bytes.free() }
+		}
+		for j := 1; j < s.entries[idx].versions.len; j++ {
+			s.entries[idx].versions[j - 1] = s.entries[idx].versions[j]
+		}
+		s.entries[idx].versions.trim(s.entries[idx].versions.len - 1)
+	}
+	s.entries[idx].versions << SecretVersion{
+		version: new_ver
+		bytes:   clone_bytes_noslices(new_value)
+	}
+	s.entries[idx].next_version = new_ver
+	s.entries[idx].active_version = new_ver
+	s.entries[idx].updated_at = s.now_ts()
+	return new_ver
 }
 
 // rollback restores active_version to a retained target_version if RollbackPolicy permits.
@@ -280,10 +476,40 @@ pub fn (mut s SecretStore) rollback(actor security.Principal, name string, targe
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret store')
 	}
-	actor.validate()!
-	_ = name
-	_ = target_version
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.check_actor_and_name(actor, name)!
+	if target_version == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'target_version must be positive')
+	}
+	if s.rollback_policy == .forbid_rollback {
+		return errors.new_literal(err_rollback_forbidden, .conflict, 'rollback forbidden by policy')
+	}
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	idx := s.find_entry_index(name)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'secret not found')
+	}
+	mut found := false
+	for j := 0; j < s.entries[idx].versions.len; j++ {
+		if s.entries[idx].versions[j].version == target_version {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errors.new_literal(err_version_not_found, .not_found, 'target version not found')
+	}
+	if s.has_prov {
+		s.provider.activate_fn(s.provider.self, s.allowed_tenant, name, target_version) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider activate failed')
+		}
+	}
+	s.entries[idx].active_version = target_version
+	s.entries[idx].updated_at = s.now_ts()
+	return target_version
 }
 
 // revoke_all_versions zeroizes and removes every version of name from the store.
@@ -294,9 +520,39 @@ pub fn (mut s SecretStore) revoke_all_versions(actor security.Principal, name st
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret store')
 	}
-	actor.validate()!
-	_ = name
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.check_actor_and_name(actor, name)!
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	idx := s.find_entry_index(name)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'secret not found')
+	}
+	if s.has_prov {
+		s.provider.delete_fn(s.provider.self, s.allowed_tenant, name) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider delete failed')
+		}
+	}
+	if s.entries[idx].name.len > 0 {
+		unsafe { s.entries[idx].name.free() }
+	}
+	for j := 0; j < s.entries[idx].versions.len; j++ {
+		if s.entries[idx].versions[j].bytes.len > 0 {
+			memory.zeroize_bytes(mut s.entries[idx].versions[j].bytes)
+		}
+		if s.entries[idx].versions[j].bytes.cap > 0 {
+			unsafe { s.entries[idx].versions[j].bytes.free() }
+		}
+	}
+	if s.entries[idx].versions.cap > 0 {
+		unsafe { s.entries[idx].versions.free() }
+	}
+	for i := idx + 1; i < s.entries.len; i++ {
+		s.entries[i - 1] = s.entries[i]
+	}
+	s.entries.trim(s.entries.len - 1)
 }
 
 // meta returns an owned SecretMeta snapshot cloned under lock (caller calls destroy()).
@@ -307,9 +563,22 @@ pub fn (mut s SecretStore) meta(actor security.Principal, name string) !SecretMe
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret store')
 	}
-	actor.validate()!
-	_ = name
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	s.check_actor_and_name(actor, name)!
+	s.mtx.@lock()
+	defer {
+		s.mtx.unlock()
+	}
+	idx := s.find_entry_index(name)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'secret not found')
+	}
+	return SecretMeta{
+		name:           clone_str(s.entries[idx].name)
+		active_version: s.entries[idx].active_version
+		version_count:  s.entries[idx].versions.len
+		updated_at:     s.entries[idx].updated_at
+		owned:          true
+	}
 }
 
 // destroy zeroizes every stored version best-effort and releases all resources idempotently.
@@ -375,10 +644,11 @@ pub fn (r &SecretRedactor) clean_text(text string, max_bytes int, overflow obser
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret redactor')
 	}
-	_ = text
-	_ = max_bytes
-	_ = overflow
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	ref := r.inner.ref() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized secret redactor')
+	}
+	return ref.sanitize_text(text, max_bytes, overflow)
 }
 
 // is_universal_redaction always returns false; pattern redaction cannot prove absence of arbitrary encodings.
