@@ -89,3 +89,9 @@ when.operation = "cap_file_revoked_live_rejected"
 then.ok = false
 then.error_code = "120605"
 then.category = "closed"
+
+[approval]
+behavior_ref = "dr2b:bf880e7168ed"
+assurance_ref = "dr2a:cd8a49213b49"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

@@ -98,3 +98,9 @@ then.ok = true
 then.error_code = ""
 then.bool_output = true
 then.bool_secondary = false
+
+[approval]
+behavior_ref = "dr2b:c5b9bf7015ee"
+assurance_ref = "dr2a:a973814929ac"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

@@ -94,3 +94,9 @@ when.text_secondary = "1.0.0"
 then.ok = true
 then.error_code = ""
 then.int_output = -1
+
+[approval]
+behavior_ref = "dr2b:a8e28edf650a"
+assurance_ref = "dr2a:5617ea0b17c4"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

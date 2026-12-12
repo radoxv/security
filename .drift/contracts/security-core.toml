@@ -100,3 +100,9 @@ when.operation = "core_decision_zero_value"
 then.ok = true
 then.error_code = ""
 then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:cf7094073925"
+assurance_ref = "dr2a:b5e68653e907"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

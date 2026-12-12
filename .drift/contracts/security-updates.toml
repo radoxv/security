@@ -109,3 +109,9 @@ when.operation = "upd_lower_semver_same_epoch_rejected"
 then.ok = false
 then.error_code = "121104"
 then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:14445acf9d85"
+assurance_ref = "dr2a:5ed538d2677e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

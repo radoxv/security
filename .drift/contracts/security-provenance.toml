@@ -94,3 +94,9 @@ when.operation = "prov_untrusted_repo_for_root"
 then.ok = false
 then.error_code = "120911"
 then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:bb747b4abd18"
+assurance_ref = "dr2a:9701ee0cf02e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

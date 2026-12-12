@@ -121,3 +121,9 @@ when.operation = "prim_sig_provider_reject_sha256"
 then.ok = false
 then.error_code = "120104"
 then.category = "unsupported"
+
+[approval]
+behavior_ref = "dr2b:3cd96361f94a"
+assurance_ref = "dr2a:23a537cb8c83"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

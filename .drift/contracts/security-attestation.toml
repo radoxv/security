@@ -122,3 +122,9 @@ when.operation = "att_require_trusted_unknown"
 then.ok = false
 then.error_code = "121007"
 then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:6455cef873ad"
+assurance_ref = "dr2a:67383e19c475"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

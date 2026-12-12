@@ -98,3 +98,9 @@ then.ok = true
 then.error_code = ""
 then.text_output = "https://idp.acme.test|bob"
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:bdfc1932e90f"
+assurance_ref = "dr2a:c8ae7ed2f15c"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

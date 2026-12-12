@@ -71,3 +71,9 @@ when.int_input = 0
 then.ok = false
 then.error_code = "120301"
 then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:e0f2cdebb262"
+assurance_ref = "dr2a:dacf3a240d01"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

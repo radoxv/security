@@ -110,3 +110,9 @@ when.operation = "sb_unset_enforcement_mode"
 then.ok = false
 then.error_code = "120801"
 then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:bfccf0ea92d7"
+assurance_ref = "dr2a:10e19a007d75"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

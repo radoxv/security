@@ -97,3 +97,9 @@ then.ok = true
 then.error_code = ""
 then.bool_output = false
 then.status = "default_deny"
+
+[approval]
+behavior_ref = "dr2b:f3f454e76a4f"
+assurance_ref = "dr2a:f4dec74fa265"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

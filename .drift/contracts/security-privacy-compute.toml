@@ -105,3 +105,9 @@ when.operation = "pc_provider_param_digest_mismatch"
 then.ok = false
 then.error_code = "121407"
 then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:941eab0d0982"
+assurance_ref = "dr2a:c8b94bc58633"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z

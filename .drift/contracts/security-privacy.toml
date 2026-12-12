@@ -83,3 +83,9 @@ then.ok = true
 then.error_code = ""
 then.int_output = 2
 then.text_output = "pii,confidential"
+
+[approval]
+behavior_ref = "dr2b:2a9e19d75347"
+assurance_ref = "dr2a:e23fda80c57b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:09:40Z
