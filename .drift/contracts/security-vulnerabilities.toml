@@ -1,0 +1,96 @@
+drift = "0.3"
+id = "security-vulnerabilities"
+intent = "Verify security.vulnerabilities: strict PURL ComponentId parsing and normalization, exact ecosystem and semver Advisory matching, verifiable VexStatement triage, explicit UnknownComponent reporting, and access-gated redacted IncidentRecord timelines."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.vulnerabilities"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["vulnerabilities/*.v"]
+
+[cases.purl-parse-and-canonical-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "vuln_purl_roundtrip"
+when.text_arg = "pkg:vlang/radoxv/security@0.1.0"
+then.ok = true
+then.error_code = ""
+then.text_output = "pkg:vlang/radoxv/security@0.1.0"
+
+[cases.invalid-purl-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "vuln_purl_invalid"
+when.text_arg = "not-a-purl"
+then.ok = false
+then.error_code = "121204"
+then.category = "invalid_input"
+
+[cases.scan-matches-exact-range-applies-vex-and-reports-unknowns]
+at = ["unit"]
+writes = []
+when.operation = "vuln_scan_exact_and_vex"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.status = "not_affected"
+then.bool_output = false
+
+[cases.scan-excludes-fixed-max-exclusive-boundary]
+at = ["unit"]
+writes = []
+when.operation = "vuln_scan_fixed_boundary"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+
+[cases.vex-without-justification-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "vuln_vex_missing_justification"
+then.ok = false
+then.error_code = "121203"
+then.category = "invalid_input"
+
+[cases.incident-record-enforces-access-gate-and-redacts-notes]
+at = ["unit"]
+writes = []
+when.operation = "vuln_incident_access_and_redact"
+when.text_arg = "secret=leak-123"
+then.ok = true
+then.error_code = ""
+then.text_output = "[REDACTED]"
+then.bool_output = true
+
+[cases.incident-record-denies-insufficient-access-level]
+at = ["unit"]
+writes = []
+when.operation = "vuln_incident_access_denied"
+then.ok = false
+then.error_code = "121206"
+then.category = "conflict"
+
+[cases.reversed-advisory-semver-range-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "vuln_reversed_advisory_range"
+then.ok = false
+then.error_code = "121203"
+then.category = "invalid_input"
+
+[cases.prerelease-sorts-before-final-release]
+at = ["unit"]
+writes = []
+when.operation = "vuln_semver_prerelease_order"
+when.text_arg = "1.0.0-alpha.1"
+when.text_secondary = "1.0.0"
+then.ok = true
+then.error_code = ""
+then.int_output = -1

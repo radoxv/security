@@ -1,0 +1,73 @@
+drift = "0.3"
+id = "security-inventory"
+intent = "Verify security.inventory: static cryptographic asset discovery over inspect.Project, explicit UnknownAsset preservation (is_exhaustive_scan == false), retention-horizon PQC MigrationPlan, and codec.json-validated CBOM JSON export."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.inventory"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["inventory/*.v"]
+
+[cases.scan-project-classifies-assets-and-preserves-unknowns]
+at = ["unit"]
+writes = []
+when.operation = "inv_scan_sample_project"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.text_output = "md5,ed25519"
+then.bool_output = false
+
+[cases.migration-plan-flags-quantum-vulnerable-under-long-retention]
+at = ["unit"]
+writes = []
+when.operation = "inv_migration_plan_long_retention"
+when.int_input = 15
+when.int_arg = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+
+[cases.cbom-export-produces-valid-json-with-unknowns-and-non-exhaustive]
+at = ["unit"]
+writes = []
+when.operation = "inv_export_cbom_json"
+then.ok = true
+then.error_code = ""
+then.text_output = "cbom-v1"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.scan-uninitialized-project-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "inv_scan_uninitialized_project"
+then.ok = false
+then.error_code = "120302"
+then.category = "invalid_input"
+
+[cases.scan-asset-limit-exceeded-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "inv_scan_limit_exceeded"
+when.int_limit = 1
+then.ok = false
+then.error_code = "120304"
+then.category = "limit_exceeded"
+
+[cases.invalid-retention-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "inv_invalid_retention"
+when.int_input = 0
+then.ok = false
+then.error_code = "120301"
+then.category = "invalid_input"

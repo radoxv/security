@@ -1,0 +1,91 @@
+drift = "0.3"
+id = "security-capabilities"
+intent = "Verify security.capabilities: store-bound opaque CapabilityToken, strictly attenuating delegation forbidding rights/scope/tenant/expiry amplification, cascading revocation, path-jailed FileReadCapability, and default-deny NetworkEgressCapability."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.capabilities"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["capabilities/*.v"]
+
+[cases.attenuated-delegation-and-scope-check-succeed]
+at = ["unit"]
+writes = []
+when.operation = "cap_delegate_valid"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.delegation-rights-amplification-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "cap_delegate_amplify_rights"
+then.ok = false
+then.error_code = "120607"
+then.category = "conflict"
+
+[cases.delegation-scope-widening-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cap_delegate_widen_scope"
+then.ok = false
+then.error_code = "120607"
+then.category = "conflict"
+
+[cases.cascading-revocation-revokes-descendants-only]
+at = ["unit"]
+writes = []
+when.operation = "cap_cascading_revoke"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.cross-store-token-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cap_cross_store_rejected"
+then.ok = false
+then.error_code = "120612"
+then.category = "conflict"
+
+[cases.expired-capability-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cap_expired_rejected"
+then.ok = false
+then.error_code = "120606"
+then.category = "timeout"
+
+[cases.file-read-capability-jails-and-blocks-traversal]
+at = ["unit"]
+writes = []
+when.operation = "cap_file_jail_escape"
+then.ok = false
+then.error_code = "120610"
+then.category = "invalid_input"
+then.text_output = "/srv/data/reports/q1.csv"
+
+[cases.network-egress-capability-default-deny]
+at = ["unit"]
+writes = []
+when.operation = "cap_egress_default_deny"
+then.ok = false
+then.error_code = "120611"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.file-read-capability-enforces-live-revocation]
+at = ["unit"]
+writes = []
+when.operation = "cap_file_revoked_live_rejected"
+then.ok = false
+then.error_code = "120605"
+then.category = "closed"

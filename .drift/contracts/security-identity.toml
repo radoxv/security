@@ -1,0 +1,100 @@
+drift = "0.3"
+id = "security-identity"
+intent = "Verify security.identity: HS256 and external-provider JWT verification, strict rejection of alg=none, algorithm mismatch, tampered signature, wrong issuer/audience, expired/not-yet-valid token, nonce mismatch, issuer-namespaced Identity mapping, and permanent SessionStore revocation."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.identity"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["identity/*.v"]
+
+[cases.hs256-sign-verify-and-identity-mapping]
+at = ["unit"]
+writes = []
+when.operation = "id_hs256_roundtrip"
+then.ok = true
+then.error_code = ""
+then.text_output = "https://idp.acme.test|alice|acme"
+then.bool_output = true
+
+[cases.jwt-alg-none-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_alg_none"
+then.ok = false
+then.error_code = "120504"
+then.category = "invalid_input"
+
+[cases.jwt-tampered-signature-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_tampered_sig"
+then.ok = false
+then.error_code = "120505"
+then.category = "corrupt"
+
+[cases.jwt-issuer-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_wrong_issuer"
+then.ok = false
+then.error_code = "120506"
+then.category = "invalid_input"
+
+[cases.jwt-audience-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_wrong_audience"
+then.ok = false
+then.error_code = "120507"
+then.category = "invalid_input"
+
+[cases.jwt-expired-token-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_expired"
+then.ok = false
+then.error_code = "120508"
+then.category = "timeout"
+
+[cases.jwt-nonce-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_nonce_mismatch"
+then.ok = false
+then.error_code = "120510"
+then.category = "conflict"
+
+[cases.session-store-expiry-and-permanent-revocation]
+at = ["unit"]
+writes = []
+when.operation = "id_session_revoke_and_expiry"
+then.ok = false
+then.error_code = "120511"
+then.category = "closed"
+then.status = "revoked"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.jwt-not-yet-valid-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_reject_not_yet_valid"
+then.ok = false
+then.error_code = "120509"
+then.category = "invalid_input"
+
+[cases.jwt-external-provider-verifies-issuer-bound-key]
+at = ["unit"]
+writes = []
+when.operation = "id_verify_with_provider_issuer_bound"
+then.ok = true
+then.error_code = ""
+then.text_output = "https://idp.acme.test|bob"
+then.bool_output = true

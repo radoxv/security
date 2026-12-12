@@ -1,0 +1,124 @@
+drift = "0.3"
+id = "security-attestation"
+intent = "Verify security.attestation (RFC 9334 RATS): freshness, nonce and session binding, endorsement validity and revocation, versioned ReferenceValues comparison, strict separation of .unknown from .trusted, and honest side-channel disclosure."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.attestation"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["attestation/*.v"]
+
+[cases.valid-evidence-appraises-trusted-and-discloses-side-channels]
+at = ["unit"]
+writes = []
+when.operation = "att_appraise_trusted"
+then.ok = true
+then.error_code = ""
+then.status = "trusted"
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.missing-endorsement-yields-unknown-distinct-from-trusted]
+at = ["unit"]
+writes = []
+when.operation = "att_missing_endorsement_unknown"
+then.ok = true
+then.error_code = ""
+then.status = "unknown"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.missing-expected-register-yields-unknown]
+at = ["unit"]
+writes = []
+when.operation = "att_missing_register_unknown"
+then.ok = true
+then.error_code = ""
+then.status = "unknown"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.nonce-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "att_nonce_mismatch"
+then.ok = true
+then.error_code = ""
+then.status = "nonce_mismatch"
+then.bool_output = false
+
+[cases.stale-evidence-rejected]
+at = ["unit"]
+writes = []
+when.operation = "att_stale_evidence"
+then.ok = true
+then.error_code = ""
+then.status = "stale"
+then.bool_output = false
+
+[cases.revoked-endorsement-rejected]
+at = ["unit"]
+writes = []
+when.operation = "att_revoked_endorsement"
+then.ok = true
+then.error_code = ""
+then.status = "endorsement_invalid"
+then.bool_output = false
+
+[cases.measurement-mismatch-yields-untrusted]
+at = ["unit"]
+writes = []
+when.operation = "att_measurement_mismatch"
+then.ok = true
+then.error_code = ""
+then.status = "untrusted"
+then.bool_output = false
+
+[cases.policy-version-mismatch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "att_policy_version_mismatch"
+then.ok = false
+then.error_code = "121001"
+then.category = "invalid_input"
+
+[cases.bad-evidence-signature-with-matching-measurements-untrusted]
+at = ["unit"]
+writes = []
+when.operation = "att_bad_sig_matching_measurements"
+then.ok = true
+then.error_code = ""
+then.status = "untrusted"
+then.bool_output = false
+
+[cases.future-timestamp-beyond-skew-rejected]
+at = ["unit"]
+writes = []
+when.operation = "att_future_timestamp"
+then.ok = true
+then.error_code = ""
+then.status = "future_timestamp"
+then.bool_output = false
+
+[cases.unverified-endorsement-root-signature-invalid]
+at = ["unit"]
+writes = []
+when.operation = "att_bad_endorsement_root_sig"
+then.ok = true
+then.error_code = ""
+then.status = "endorsement_invalid"
+then.bool_output = false
+
+[cases.require-trusted-fails-closed-on-unknown-verdict]
+at = ["unit"]
+writes = []
+when.operation = "att_require_trusted_unknown"
+then.ok = false
+then.error_code = "121007"
+then.category = "conflict"

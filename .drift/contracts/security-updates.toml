@@ -1,0 +1,111 @@
+drift = "0.3"
+id = "security-updates"
+intent = "Verify security.updates: signed release installation, anti-rollback security_epoch enforcement, expiry and digest checks, authorized signed RollbackTicket vs forbidden rollback, and crash-consistent storage.journal recovery with external secure-boot disclosure."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.updates"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["updates/*.v"]
+
+[cases.signed-release-installs-and-advances-version-and-epoch]
+at = ["unit"]
+writes = []
+when.operation = "upd_install_valid"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "1.1.0"
+then.bool_output = false
+
+[cases.rollback-epoch-install-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "upd_reject_anti_rollback"
+then.ok = false
+then.error_code = "121104"
+then.category = "conflict"
+then.int_output = 2
+
+[cases.expired-release-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "upd_reject_expired"
+then.ok = false
+then.error_code = "121106"
+then.category = "timeout"
+
+[cases.tampered-artifact-digest-rejected]
+at = ["unit"]
+writes = []
+when.operation = "upd_reject_digest_mismatch"
+then.ok = false
+then.error_code = "121108"
+then.category = "corrupt"
+
+[cases.invalid-signature-rejected]
+at = ["unit"]
+writes = []
+when.operation = "upd_reject_bad_sig"
+then.ok = false
+then.error_code = "121105"
+then.category = "corrupt"
+
+[cases.authorized-signed-rollback-restores-prior-slot]
+at = ["unit"]
+writes = []
+when.operation = "upd_authorized_rollback"
+then.ok = true
+then.error_code = ""
+then.status = "rolled_back"
+then.text_output = "1.0.0"
+
+[cases.rollback-forbidden-policy-rejects-ticket-atomic]
+at = ["unit"]
+writes = []
+when.operation = "upd_rollback_forbidden"
+then.ok = false
+then.error_code = "121110"
+then.category = "conflict"
+
+[cases.file-backed-journal-recovers-committed-state-after-reopen]
+at = ["unit"]
+writes = []
+when.operation = "upd_file_journal_recover"
+then.ok = true
+then.error_code = ""
+then.status = "committed"
+then.int_output = 2
+then.bool_output = false
+
+[cases.rollback-ticket-replay-rejected-after-consumption]
+at = ["unit"]
+writes = []
+when.operation = "upd_rollback_ticket_replay_rejected"
+then.ok = false
+then.error_code = "121110"
+then.category = "conflict"
+
+[cases.interrupted-staged-journal-recovers-to-last-committed-slot]
+at = ["unit"]
+writes = []
+when.operation = "upd_interrupted_stage_recovers"
+then.ok = true
+then.error_code = ""
+then.status = "committed"
+then.text_output = "1.0.0"
+then.bool_output = true
+
+[cases.lower-semver-at-same-epoch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "upd_lower_semver_same_epoch_rejected"
+then.ok = false
+then.error_code = "121104"
+then.category = "conflict"

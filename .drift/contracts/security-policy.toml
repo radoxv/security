@@ -1,0 +1,99 @@
+drift = "0.3"
+id = "security-policy"
+intent = "Verify security.policy: immutable versioned PolicySet with order-independent SHA-256 digest, default-deny evaluation, explicit-deny dominance over allow, strict tenant isolation, expired rule exclusion, and duplicate rule ID rejection."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.policy"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["policy/*.v"]
+
+[cases.empty-policy-set-denies-by-default]
+at = ["unit"]
+writes = []
+when.operation = "pol_default_deny"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "default_deny"
+
+[cases.matching-allow-rule-grants-with-audit-metadata]
+at = ["unit"]
+writes = []
+when.operation = "pol_explicit_allow"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.status = "explicit_allow"
+then.text_output = "allow-reader"
+
+[cases.explicit-deny-overrides-matching-allow]
+at = ["unit"]
+writes = []
+when.operation = "pol_deny_overrides_allow"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "explicit_deny"
+then.text_output = "deny-sensitive"
+
+[cases.cross-tenant-request-denied-even-with-matching-verb]
+at = ["unit"]
+writes = []
+when.operation = "pol_cross_tenant_denied"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "tenant_mismatch"
+
+[cases.expired-allow-rule-ignored-falls-back-to-default-deny]
+at = ["unit"]
+writes = []
+when.operation = "pol_expired_rule_ignored"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "default_deny"
+
+[cases.permuted-rule-order-produces-identical-canonical-digest-and-mutation-changes-it]
+at = ["unit"]
+writes = []
+when.operation = "pol_digest_order_invariant_and_sensitive"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.duplicate-rule-id-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "pol_duplicate_rule_id"
+then.ok = false
+then.error_code = "120705"
+then.category = "conflict"
+
+[cases.cross-issuer-same-subject-and-tenant-denied]
+at = ["unit"]
+writes = []
+when.operation = "pol_cross_issuer_denied"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "default_deny"
+
+[cases.prefix-segment-boundary-blocks-sibling-data2]
+at = ["unit"]
+writes = []
+when.operation = "pol_prefix_boundary_data2"
+when.text_arg = "/data"
+when.text_secondary = "/data2"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "default_deny"

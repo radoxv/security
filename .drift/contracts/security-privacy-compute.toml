@@ -1,0 +1,107 @@
+drift = "0.3"
+id = "security-privacy-compute"
+intent = "Verify security.privacy_compute: explicit-threat-model ProtocolSpec validation, sequential and disjoint-parallel (epsilon, delta) PrivacyBudget composition with error atomicity and NaN rejection, kernels.stats AccuracyReport, and fail-closed PrivacyComputeProviderRef."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.privacy_compute"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["privacy_compute/*.v"]
+
+[cases.privacy-budget-sequential-and-parallel-batch-exact]
+at = ["unit"]
+writes = []
+when.operation = "pc_budget_seq_and_parallel"
+then.ok = true
+then.error_code = ""
+then.int_output = 130
+then.bool_output = false
+
+[cases.privacy-budget-overspend-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "pc_budget_overspend_atomic"
+then.ok = false
+then.error_code = "121404"
+then.category = "limit_exceeded"
+then.int_output = 80
+
+[cases.privacy-budget-rejects-nan-and-inf]
+at = ["unit"]
+writes = []
+when.operation = "pc_budget_reject_nan"
+then.ok = false
+then.error_code = "121405"
+then.category = "invalid_input"
+
+[cases.mpc-protocol-requires-two-participants-and-leakage-disclosure]
+at = ["unit"]
+writes = []
+when.operation = "pc_mpc_single_participant_rejected"
+then.ok = false
+then.error_code = "121401"
+then.category = "invalid_input"
+
+[cases.accuracy-report-matches-independent-oracle]
+at = ["unit"]
+writes = []
+when.operation = "pc_accuracy_report"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.bool_output = true
+
+[cases.provider-evaluates-matching-protocol-and-discloses-no-builtin-fhe]
+at = ["unit"]
+writes = []
+when.operation = "pc_provider_evaluate_ok"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.bool_output = false
+
+[cases.provider-rejects-mechanism-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "pc_provider_protocol_mismatch"
+then.ok = false
+then.error_code = "121407"
+then.category = "conflict"
+
+[cases.provider-rejects-canceled-context]
+at = ["unit"]
+writes = []
+when.operation = "pc_provider_canceled"
+then.ok = false
+then.error_code = "121408"
+then.category = "canceled"
+
+[cases.parallel-batch-duplicate-partition-id-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pc_budget_duplicate_partition"
+then.ok = false
+then.error_code = "121403"
+then.category = "invalid_input"
+
+[cases.pure-dp-zero-delta-rejects-positive-delta]
+at = ["unit"]
+writes = []
+when.operation = "pc_budget_pure_dp_rejects_delta"
+then.ok = false
+then.error_code = "121404"
+then.category = "limit_exceeded"
+
+[cases.provider-rejects-encrypted-value-parameter-digest-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "pc_provider_param_digest_mismatch"
+then.ok = false
+then.error_code = "121407"
+then.category = "conflict"

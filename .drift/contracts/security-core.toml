@@ -1,0 +1,102 @@
+drift = "0.3"
+id = "security-core"
+intent = "Verify root module security: CapabilityId hex round-trip and error-atomic format_hex_into, canonical path validation, fail-closed Decision and Principal/Action/ResourceRef checks, and redacted SHA-256 hash-chained AuditLog with tamper detection."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["*.v"]
+
+[cases.capability-id-hex-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "core_cap_id_roundtrip"
+then.ok = true
+then.error_code = ""
+then.hex_output = "0123456789abcdef0011223344556677"
+then.bool_output = true
+
+[cases.capability-id-zero-rejected]
+at = ["unit"]
+writes = []
+when.operation = "core_cap_id_zero"
+then.ok = false
+then.error_code = "120003"
+then.category = "invalid_input"
+
+[cases.capability-id-format-too-small-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_cap_id_format_too_small"
+when.int_limit = 31
+then.ok = false
+then.error_code = "120006"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.canonical-path-and-segment-boundary-containment]
+at = ["unit"]
+writes = []
+when.operation = "core_canonical_path_and_contains"
+when.text_arg = "/data"
+when.text_secondary = "/data2"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.audit-log-redacts-secret-and-chains-sha256]
+at = ["unit"]
+writes = []
+when.operation = "core_audit_append_and_verify"
+when.text_arg = "token=super-secret-value"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "[REDACTED]"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.audit-log-tamper-and-boundary-shift-detected]
+at = ["unit"]
+writes = []
+when.operation = "core_audit_tamper_and_boundary_shift"
+then.ok = false
+then.error_code = "120007"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.audit-log-capacity-limit-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_audit_capacity_exceeded"
+when.int_limit = 1
+then.ok = false
+then.error_code = "120004"
+then.category = "limit_exceeded"
+then.int_output = 1
+then.bool_output = true
+
+[cases.audit-log-unset-severity-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_audit_unset_severity"
+then.ok = false
+then.error_code = "120003"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.decision-zero-value-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "core_decision_zero_value"
+then.ok = true
+then.error_code = ""
+then.bool_output = false

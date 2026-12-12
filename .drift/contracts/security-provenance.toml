@@ -1,0 +1,96 @@
+drift = "0.3"
+id = "security-provenance"
+intent = "Verify security.provenance: signed SLSA provenance verification against TrustPolicy roots, builder allowlists, and freshness, proving digest match alone is never authority, rejecting SBOM predicates as provenance, and disclosing is_drift_release_gate == false."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.provenance"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["provenance/*.v"]
+
+[cases.valid-signed-provenance-verifies-and-discloses-non-drift-gate]
+at = ["unit"]
+writes = []
+when.operation = "prov_verify_valid"
+then.ok = true
+then.error_code = ""
+then.status = "verified"
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.matching-digest-with-invalid-signature-is-not-authority]
+at = ["unit"]
+writes = []
+when.operation = "prov_digest_match_bad_sig"
+then.ok = true
+then.error_code = ""
+then.status = "rejected_signature_invalid"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.untrusted-root-rejected]
+at = ["unit"]
+writes = []
+when.operation = "prov_untrusted_root"
+then.ok = true
+then.error_code = ""
+then.status = "rejected_untrusted_root"
+then.bool_output = false
+
+[cases.untrusted-builder-rejected]
+at = ["unit"]
+writes = []
+when.operation = "prov_untrusted_builder"
+then.ok = true
+then.error_code = ""
+then.status = "rejected_untrusted_builder"
+then.bool_output = false
+
+[cases.expired-provenance-rejected]
+at = ["unit"]
+writes = []
+when.operation = "prov_expired"
+then.ok = true
+then.error_code = ""
+then.status = "rejected_expired"
+then.bool_output = false
+
+[cases.digest-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "prov_digest_mismatch"
+then.ok = true
+then.error_code = ""
+then.status = "rejected_digest_mismatch"
+then.bool_output = false
+
+[cases.sbom-predicate-rejected-in-trust-policy]
+at = ["unit"]
+writes = []
+when.operation = "prov_sbom_policy_rejected"
+then.ok = false
+then.error_code = "120909"
+then.category = "invalid_input"
+
+[cases.require-trusted-fails-closed-on-bad-signature-despite-digest-match]
+at = ["unit"]
+writes = []
+when.operation = "prov_require_trusted_bad_sig"
+then.ok = false
+then.error_code = "120907"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.untrusted-source-repo-for-root-rejected]
+at = ["unit"]
+writes = []
+when.operation = "prov_untrusted_repo_for_root"
+then.ok = false
+then.error_code = "120911"
+then.category = "conflict"

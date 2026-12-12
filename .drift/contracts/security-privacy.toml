@@ -1,0 +1,85 @@
+drift = "0.3"
+id = "security-privacy"
+intent = "Verify security.privacy: fail-closed PrivacyPolicy default transform, record redaction and pseudonymization != anonymization enforcement, revocable ConsentStore, retention expiry with verifiable SHA-256 DeletionReceipts, and fail-closed DataFlowRule export checks."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.privacy"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["privacy/*.v"]
+
+[cases.redact-record-pseudonymizes-and-keeps-is-anonymized-false]
+at = ["unit"]
+writes = []
+when.operation = "priv_redact_and_pseudonymize"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "[REDACTED]"
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.policy-pass-through-default-rejected-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "priv_policy_passthrough_default_rejected"
+then.ok = false
+then.error_code = "121301"
+then.category = "invalid_input"
+
+[cases.export-pseudonymized-to-public-denied]
+at = ["unit"]
+writes = []
+when.operation = "priv_export_pseudo_public_denied"
+then.ok = false
+then.error_code = "121304"
+then.category = "conflict"
+
+[cases.export-without-required-consent-denied]
+at = ["unit"]
+writes = []
+when.operation = "priv_export_missing_consent"
+then.ok = false
+then.error_code = "121304"
+then.category = "conflict"
+
+[cases.consent-store-missing-returns-not-found]
+at = ["unit"]
+writes = []
+when.operation = "priv_consent_missing_not_found"
+then.ok = false
+then.error_code = "121305"
+then.category = "not_found"
+
+[cases.consent-grant-check-and-permanent-revocation]
+at = ["unit"]
+writes = []
+when.operation = "priv_consent_revoke"
+then.ok = false
+then.error_code = "121306"
+then.category = "closed"
+then.bool_output = true
+
+[cases.retention-expiry-and-verifiable-deletion-receipt]
+at = ["unit"]
+writes = []
+when.operation = "priv_retention_deletion_receipt"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.classify-schema-defaults-unlisted-fields-confidential]
+at = ["unit"]
+writes = []
+when.operation = "priv_classify_schema"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "pii,confidential"

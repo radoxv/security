@@ -1,0 +1,112 @@
+drift = "0.3"
+id = "security-sandbox"
+intent = "Verify security.sandbox (unified sandbox + security.isolation boundary): fail-closed rejection of missing or incapable providers with zero native fallback, finite SandboxLimits enforcement, hostcall allowlist, mount read-only ceiling, default-deny egress, context cancellation, and honest ExitReport TCB disclosure."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.sandbox"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["sandbox/*.v"]
+
+[cases.missing-provider-fails-closed-no-native-fallback]
+at = ["unit"]
+writes = []
+when.operation = "sb_missing_provider"
+then.ok = false
+then.error_code = "120804"
+then.category = "unavailable"
+
+[cases.incapable-provider-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "sb_incapable_provider"
+then.ok = false
+then.error_code = "120805"
+then.category = "unsupported"
+
+[cases.valid-manifest-runs-through-provider-and-reports-tcb]
+at = ["unit"]
+writes = []
+when.operation = "sb_run_valid_manifest"
+then.ok = true
+then.error_code = ""
+then.status = "exited_ok"
+then.int_output = 0
+then.bool_output = true
+then.text_output = "linux-ns-cgroup-v2"
+
+[cases.disallowed-hostcall-rejected-before-provider-invocation]
+at = ["unit"]
+writes = []
+when.operation = "sb_hostcall_denied"
+then.ok = false
+then.error_code = "120807"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.mount-escalation-readonly-to-readwrite-rejected]
+at = ["unit"]
+writes = []
+when.operation = "sb_mount_escalation_denied"
+then.ok = false
+then.error_code = "120808"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.network-request-under-deny-all-egress-rejected]
+at = ["unit"]
+writes = []
+when.operation = "sb_egress_denied"
+then.ok = false
+then.error_code = "120809"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.canceled-context-aborts-before-execution]
+at = ["unit"]
+writes = []
+when.operation = "sb_canceled_context"
+then.ok = false
+then.error_code = "120810"
+then.category = "canceled"
+then.bool_output = false
+
+[cases.unlimited-memory-limit-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "sb_unlimited_memory_rejected"
+then.ok = false
+then.error_code = "120801"
+then.category = "invalid_input"
+
+[cases.deadline-exceeded-returns-timeout]
+at = ["unit"]
+writes = []
+when.operation = "sb_deadline_timeout"
+then.ok = false
+then.error_code = "120811"
+then.category = "timeout"
+
+[cases.provider-receives-effective-egress-allowlist-and-verified-artifact]
+at = ["unit"]
+writes = []
+when.operation = "sb_provider_receives_egress_allowlist"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.text_output = "api.acme.test:443"
+then.bool_output = true
+
+[cases.unset-enforcement-mode-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "sb_unset_enforcement_mode"
+then.ok = false
+then.error_code = "120801"
+then.category = "invalid_input"

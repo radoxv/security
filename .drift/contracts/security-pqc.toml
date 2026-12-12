@@ -1,0 +1,100 @@
+drift = "0.3"
+id = "security-pqc"
+intent = "Verify security.pqc: exact NIST FIPS 203/204/205 parameter tables, bounded KeyContainer round-trip and allowlist/size rejection, anti-downgrade HybridPolicy negotiation, honest ProviderCapabilities disclosure, and audited KemProviderRef/PqcSignatureProviderRef size enforcement."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.pqc"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["pqc/*.v"]
+
+[cases.fips-203-204-205-exact-parameter-sizes]
+at = ["unit"]
+writes = []
+when.operation = "pqc_params_ml_kem_768_and_ml_dsa_65"
+then.ok = true
+then.error_code = ""
+then.int_output = 1184
+then.int_secondary = 3309
+then.bool_output = true
+
+[cases.key-container-roundtrip-and-allowlist-enforcement]
+at = ["unit"]
+writes = []
+when.operation = "pqc_key_container_roundtrip"
+then.ok = true
+then.error_code = ""
+then.int_output = 1184
+then.bool_output = true
+
+[cases.key-container-disallowed-algorithm-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pqc_key_container_disallowed_alg"
+then.ok = false
+then.error_code = "120204"
+then.category = "unsupported"
+
+[cases.key-container-truncated-or-bad-magic-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pqc_key_container_corrupt"
+then.ok = false
+then.error_code = "120211"
+then.category = "corrupt"
+
+[cases.hybrid-policy-selects-preferred-mutual-suite]
+at = ["unit"]
+writes = []
+when.operation = "pqc_hybrid_select_mutual"
+then.ok = true
+then.error_code = ""
+then.text_output = "x25519_ml_kem_768"
+
+[cases.hybrid-policy-rejects-classical-only-downgrade]
+at = ["unit"]
+writes = []
+when.operation = "pqc_hybrid_reject_downgrade"
+then.ok = false
+then.error_code = "120206"
+then.category = "conflict"
+
+[cases.kem-provider-enforces-exact-fips-sizes-and-honest-caps]
+at = ["unit"]
+writes = []
+when.operation = "pqc_kem_provider_roundtrip"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.pqc-signature-provider-rejects-wrong-sig-size]
+at = ["unit"]
+writes = []
+when.operation = "pqc_sig_wrong_size"
+then.ok = false
+then.error_code = "120205"
+then.category = "invalid_input"
+
+[cases.key-container-trailing-bytes-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pqc_key_container_trailing_garbage"
+then.ok = false
+then.error_code = "120211"
+then.category = "corrupt"
+
+[cases.hybrid-policy-explicit-transition-returns-structured-flag]
+at = ["unit"]
+writes = []
+when.operation = "pqc_hybrid_explicit_transition"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
