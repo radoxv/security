@@ -381,10 +381,6 @@ pub fn (mut s SecretStore) get(actor security.Principal, name string) !SecretByt
 	defer {
 		s.mtx.unlock()
 	}
-	idx := s.find_entry_index(name)
-	if idx < 0 {
-		return errors.new_literal(err_not_found, .not_found, 'secret not found')
-	}
 	if s.has_prov {
 		mut buf := []u8{len: s.max_secret_bytes, cap: s.max_secret_bytes}
 		unsafe { buf.flags.set(.noslices) }
@@ -405,6 +401,10 @@ pub fn (mut s SecretStore) get(actor security.Principal, name string) !SecretByt
 			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider returned invalid length')
 		}
 		return new_secret_bytes(buf[..written], s.max_secret_bytes)
+	}
+	idx := s.find_entry_index(name)
+	if idx < 0 {
+		return errors.new_literal(err_not_found, .not_found, 'secret not found')
 	}
 	active_ver := s.entries[idx].active_version
 	for j := 0; j < s.entries[idx].versions.len; j++ {

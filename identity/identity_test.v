@@ -284,3 +284,109 @@ fn test_verify_with_provider_and_session_store() ! {
 	assert store.status(sid1)! == .revoked
 	assert store.status(sid3)! == .active
 }
+
+fn test_hs256_exact_exp_zero_skew_and_retired_key_verify_only() ! {
+	wall := clock.new_timestamp(1_700_000_100, 0, 0, .utc_z, 0, .manual)!
+	mut mc := clock.new_manual_clock(wall, 1_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+
+	raw := []u8{len: 32, cap: 32, init: u8(0x7c)}
+	defer {
+		unsafe { raw.free() }
+	}
+	mut key := primitives.new_key(primitives.KeyConfig{
+		key_id:      'rot-k1'
+		algorithm:   .hmac_sha256
+		usage:       .hmac_auth
+		policy_mode: .standard_approved_only
+	}, raw)!
+	defer {
+		key.destroy()
+	}
+
+	// Sign two tokens while key is .active: one expiring at exact now (1_700_000_100), one later (1_700_000_200).
+	tok_exact_exp := sign_hs256_token(ClaimsInput{
+		key_id:   'rot-k1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		jti:      'jti-exp'
+		exp_unix: 1_700_000_100
+	}, &key, 1024)!
+	defer {
+		unsafe { tok_exact_exp.free() }
+	}
+	tok_valid := sign_hs256_token(ClaimsInput{
+		key_id:   'rot-k1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		jti:      'jti-ok'
+		exp_unix: 1_700_000_200
+	}, &key, 1024)!
+	defer {
+		unsafe { tok_valid.free() }
+	}
+
+	// Retire key: signing new tokens MUST fail, while verifying previously signed tokens MUST succeed.
+	key.retire()!
+	if s_bad := sign_hs256_token(ClaimsInput{
+		key_id:   'rot-k1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		jti:      'jti-new'
+		exp_unix: 1_700_000_300
+	}, &key, 1024)
+	{
+		unsafe { s_bad.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	iss := ['https://idp.acme.test']
+	algs := [TokenAlg.hs256]
+	defer {
+		unsafe {
+			(&array(&iss)).free()
+			algs.free()
+		}
+	}
+	mut v := new_token_verifier(VerifierConfig{
+		allowed_issuers:    iss
+		expected_audience:  'api.acme.test'
+		allowed_algs:       algs
+		max_clock_skew_sec: 0
+		max_token_bytes:    1024
+		require_nonce:      false
+		require_jti:        true
+		clock:              clk
+	})!
+	defer {
+		v.destroy()
+	}
+
+	// Exclusive expiry at skew == 0: now == exp MUST be rejected with err_token_expired.
+	if mut c_exp := v.verify_hs256(tok_exact_exp, 'https://idp.acme.test', &key, '') {
+		c_exp.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_token_expired
+		errors.destroy_error(err)
+	}
+
+	// Retired key still verifies valid non-expired token.
+	mut c_ok := v.verify_hs256(tok_valid, 'https://idp.acme.test', &key, '')!
+	defer {
+		c_ok.destroy()
+	}
+	assert c_ok.sub == 'alice'
+}

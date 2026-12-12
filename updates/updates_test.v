@@ -310,3 +310,125 @@ fn test_updates_file_journal_and_stage_recovery() ! {
 	assert u2.highest_epoch() == 2
 	u2.destroy()
 }
+
+fn test_rollback_ticket_replay_blocked_across_file_reopen() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	prov := make_upd_provider()!
+	pub_key := [u8(0x11), 0x22, 0x33, 0x44]
+	art1 := [u8(1), 2, 3]
+	art2 := [u8(4), 5, 6]
+	dummy_sig := [u8(1)]
+	defer {
+		unsafe {
+			pub_key.free()
+			art1.free()
+			art2.free()
+			dummy_sig.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+	dig2 := inspect.sha256_bytes(art2)
+
+	tmp := os.temp_dir()
+	fname := 'radoxv_sec_upd_replay_${os.getpid()}.jrn'
+	jpath := '${tmp}${os.path_separator}${fname}'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe {
+			tmp.free()
+			fname.free()
+			jpath.free()
+		}
+	}
+
+	cfg := UpdaterConfig{
+		updater_id:         'node-replay'
+		initial_version:    SemVer{1, 0, 0}
+		initial_epoch:      1
+		initial_digest:     dig1
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .signed_rollback_ticket
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .fsync_data
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  16384
+		clock:              clk_ref
+	}
+
+	pkg2_u := ReleasePackage{
+		version:         SemVer{1, 1, 0}
+		security_epoch:  2
+		artifact_digest: dig2
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig2 := sign_pkg(pub_key, pkg2_u)!
+	defer {
+		unsafe { sig2.free() }
+	}
+	pkg2 := ReleasePackage{
+		...pkg2_u
+		signature: sig2
+	}
+
+	tkt_u := RollbackTicket{
+		updater_id:      'node-replay'
+		ticket_id:       'tkt-single-use-1'
+		from_version:    SemVer{1, 1, 0}
+		from_epoch:      2
+		target_version:  SemVer{1, 0, 0}
+		target_epoch:    1
+		target_digest:   dig1
+		reason:          'hotfix regression'
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut tsig := sign_ticket(pub_key, tkt_u)!
+	defer {
+		unsafe { tsig.free() }
+	}
+	tkt := RollbackTicket{
+		...tkt_u
+		signature: tsig
+	}
+
+	mut ctx := bctx.background()
+	mut u1 := open_file(jpath, cfg)!
+	u1.install(mut ctx, pkg2, art2)!
+	u1.rollback(mut ctx, tkt)!
+	assert u1.state() == .rolled_back
+	assert u1.highest_epoch() == 2
+	u1.destroy()
+
+	// Reopen from disk, reinstall pkg2, and attempt to replay the already-consumed rollback ticket.
+	mut u2 := open_file(jpath, cfg)!
+	assert u2.highest_epoch() == 2
+	u2.install(mut ctx, pkg2, art2)!
+	if _ := u2.rollback(mut ctx, tkt) {
+		u2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_rollback_unauthorized
+		errors.destroy_error(err)
+	}
+	assert u2.current_version() == SemVer{1, 1, 0}
+	u2.destroy()
+}

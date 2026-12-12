@@ -556,3 +556,72 @@ fn test_key_and_aead_and_signature_providers() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn mock_persist_fail(_ string, _ u64, _ voidptr) ! {
+	return errors.new_literal(err_provider_unavailable, .unavailable, 'disk full')
+}
+
+fn test_nonce_guard_max_u64_and_persist_failure_rollback() ! {
+	// Single-message guard starting at max_u64 must issue final nonce without u64 wraparound and then exhaust.
+	mut g := new_nonce_guard(NonceGuardConfig{
+		key_id:        'k-max'
+		prefix_u32:    u32(0x11223344)
+		start_counter: max_u64
+		policy:        NoncePolicy{
+			mode:            .monotonic_counter_96
+			max_messages:    1
+			rekey_threshold: 1
+		}
+	})!
+	defer {
+		g.destroy()
+	}
+	mut n := []u8{len: 12, cap: 12, init: u8(0xaa)}
+	defer {
+		unsafe { n.free() }
+	}
+	assert g.next_nonce_into(mut n)! == 12
+	assert n[0] == 0x11 && n[3] == 0x44 && n[4] == 0xff && n[11] == 0xff
+	assert g.issued_count() == 1
+	assert g.needs_rekey()
+
+	mut sentinel := []u8{len: 12, cap: 12, init: u8(0x55)}
+	defer {
+		unsafe { sentinel.free() }
+	}
+	if _ := g.next_nonce_into(mut sentinel) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nonce_exhausted
+		errors.destroy_error(err)
+	}
+	for b in sentinel {
+		assert b == 0x55
+	}
+
+	// Failing persist_fn must leave issued_count() == 0 and dst untouched.
+	mut gp := new_nonce_guard(NonceGuardConfig{
+		key_id:        'k-persist'
+		prefix_u32:    1
+		start_counter: 0
+		persist_fn:    mock_persist_fail
+		policy:        NoncePolicy{
+			mode:                      .monotonic_counter_96
+			max_messages:              4
+			rekey_threshold:           2
+			require_crash_persistence: true
+		}
+	})!
+	defer {
+		gp.destroy()
+	}
+	if _ := gp.next_nonce_into(mut sentinel) {
+		assert false
+	} else {
+		errors.destroy_error(err)
+	}
+	assert gp.issued_count() == 0
+	for b in sentinel {
+		assert b == 0x55
+	}
+}

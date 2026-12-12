@@ -230,3 +230,137 @@ fn test_secret_redactor() {
 	assert redacted
 	assert cleaned == '[REDACTED]'
 }
+
+struct MockVaultState {
+mut:
+	fail_fetch    bool
+	store_calls   int
+	activate_ver  u64
+	delete_calls  int
+	last_tenant   string
+	stored_secret [16]u8
+	stored_len    int
+}
+
+fn mock_vault_fetch(self voidptr, tenant_id string, name string, version u64, mut dst []u8) !(u64, int) {
+	_ = name
+	_ = version
+	mut st := unsafe { &MockVaultState(self) }
+	st.last_tenant = tenant_id
+	if st.fail_fetch {
+		return errors.new_literal(err_provider_failed, .unavailable, 'remote vault unavailable')
+	}
+	if st.stored_len == 0 || st.stored_len > dst.len {
+		return errors.new_literal(err_not_found, .not_found, 'not in mock vault')
+	}
+	for i := 0; i < st.stored_len; i++ {
+		dst[i] = st.stored_secret[i]
+	}
+	return u64(1), st.stored_len
+}
+
+fn mock_vault_store(self voidptr, tenant_id string, name string, expected_active u64, new_version u64, value []u8) ! {
+	_ = name
+	_ = expected_active
+	_ = new_version
+	mut st := unsafe { &MockVaultState(self) }
+	st.store_calls++
+	st.last_tenant = tenant_id
+	n := if value.len <= 16 { value.len } else { 16 }
+	for i := 0; i < n; i++ {
+		st.stored_secret[i] = value[i]
+	}
+	st.stored_len = n
+}
+
+fn mock_vault_activate(self voidptr, tenant_id string, name string, target_version u64) ! {
+	_ = name
+	mut st := unsafe { &MockVaultState(self) }
+	st.last_tenant = tenant_id
+	st.activate_ver = target_version
+}
+
+fn mock_vault_delete(self voidptr, tenant_id string, name string) ! {
+	_ = name
+	mut st := unsafe { &MockVaultState(self) }
+	st.last_tenant = tenant_id
+	st.delete_calls++
+	st.stored_len = 0
+}
+
+fn test_secret_store_with_external_provider_authoritative_and_fail_closed() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+
+	mut vst := MockVaultState{}
+	// Pre-populate a remote secret not created through this SecretStore handle.
+	vst.stored_secret[0] = `k`
+	vst.stored_secret[1] = `m`
+	vst.stored_secret[2] = `s`
+	vst.stored_len = 3
+
+	prov := VaultProviderRef{
+		self:        voidptr(&vst)
+		name:        'mock-kms'
+		fetch_fn:    mock_vault_fetch
+		store_fn:    mock_vault_store
+		activate_fn: mock_vault_activate
+		delete_fn:   mock_vault_delete
+	}
+	mut store := new_secret_store_with_provider(SecretStoreConfig{
+		max_secrets:             4
+		max_versions_per_secret: 3
+		max_secret_bytes:        32
+		rollback_policy:         .allow_previous_version
+		allowed_tenant:          't-kms'
+		clock:                   clk_ref
+		redactor:                red_ref
+	}, prov)!
+	defer {
+		store.destroy()
+	}
+	actor := make_actor('t-kms')
+
+	// Authoritative fetch works even for pre-existing remote secrets.
+	mut pre := store.get(actor, 'preexisting')!
+	assert pre.len() == 3
+	pre.destroy()
+	assert vst.last_tenant == 't-kms'
+
+	// Put + rotate + rollback delegate to provider.
+	v1 := 'sec-v1'.bytes()
+	v2 := 'sec-v2'.bytes()
+	defer {
+		unsafe {
+			v1.free()
+			v2.free()
+		}
+	}
+	assert store.put(actor, 'api_key', v1)! == 1
+	assert store.rotate(actor, 'api_key', v2)! == 2
+	assert vst.store_calls == 2
+	assert store.rollback(actor, 'api_key', 1)! == 1
+	assert vst.activate_ver == 1
+
+	// When remote vault fails, get MUST fail closed with err_provider_failed (never serve stale cache).
+	vst.fail_fetch = true
+	if mut leaked := store.get(actor, 'api_key') {
+		leaked.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	vst.fail_fetch = false
+
+	store.revoke_all_versions(actor, 'api_key')!
+	assert vst.delete_calls == 1
+}
