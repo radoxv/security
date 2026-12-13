@@ -7,6 +7,7 @@ import inspect
 import observe
 import os
 import security.primitives
+import sync
 import time
 
 fn upd_test_selftest(_ voidptr) ! {
@@ -431,4 +432,224 @@ fn test_rollback_ticket_replay_blocked_across_file_reopen() ! {
 	}
 	assert u2.current_version() == SemVer{1, 1, 0}
 	u2.destroy()
+}
+
+struct UpdaterStopFlag {
+mut:
+	mtx         &sync.Mutex = unsafe { nil }
+	ready_count int
+	done        bool
+}
+
+struct UpdaterReaderArgs {
+mut:
+	upd   &Updater         = unsafe { nil }
+	stop  &UpdaterStopFlag = unsafe { nil }
+	reads int
+	ok    bool
+}
+
+fn updater_reader_worker(args &UpdaterReaderArgs) {
+	mut a := unsafe { args }
+	mut marked_ready := false
+	for {
+		v := a.upd.current_version()
+		e := a.upd.current_epoch()
+		h := a.upd.highest_epoch()
+		st := a.upd.state()
+		if v.major == 0 || e == 0 || h < e || st == .unset {
+			if !marked_ready {
+				a.stop.mtx.lock()
+				a.stop.ready_count++
+				a.stop.mtx.unlock()
+			}
+			return
+		}
+		a.reads++
+		a.stop.mtx.lock()
+		if !marked_ready {
+			marked_ready = true
+			a.stop.ready_count++
+		}
+		done := a.stop.done
+		a.stop.mtx.unlock()
+		if done {
+			break
+		}
+	}
+	a.ok = true
+}
+
+fn wait_updater_readers_ready(mut stop UpdaterStopFlag, expected int) bool {
+	start := time.sys_mono_now()
+	for {
+		stop.mtx.lock()
+		rc := stop.ready_count
+		stop.mtx.unlock()
+		if rc >= expected {
+			return true
+		}
+		now := time.sys_mono_now()
+		if now >= start && (now - start) >= u64(5_000_000_000) {
+			return false
+		}
+		time.sleep(100 * time.microsecond)
+	}
+	return false
+}
+
+fn test_updater_concurrent_install_and_queries_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	prov := make_upd_provider()!
+
+	mut pub_key := []u8{len: 32, cap: 32, init: u8(0x22)}
+	defer {
+		unsafe { pub_key.free() }
+	}
+	art1 := [u8(1), 2, 3]
+	art2 := [u8(4), 5, 6]
+	art3 := [u8(7), 8, 9]
+	defer {
+		unsafe {
+			art1.free()
+			art2.free()
+			art3.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+	dig2 := inspect.sha256_bytes(art2)
+	dig3 := inspect.sha256_bytes(art3)
+	dummy_sig := []u8{len: 32, cap: 32, init: u8(0xaa)}
+	defer {
+		unsafe { dummy_sig.free() }
+	}
+
+	mut upd := &Updater{}
+	upd_val := open_memory(UpdaterConfig{
+		updater_id:         'node-tsan'
+		initial_version:    SemVer{1, 0, 0}
+		initial_epoch:      1
+		initial_digest:     dig1
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .forbid_rollback
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .memory_only
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  65536
+		clock:              clk_ref
+	}) or {
+		unsafe { free(upd) }
+		return err
+	}
+	unsafe {
+		*upd = upd_val
+	}
+	defer {
+		upd.destroy()
+		unsafe { free(upd) }
+	}
+
+	pkg2_u := ReleasePackage{
+		version:         SemVer{1, 1, 0}
+		security_epoch:  2
+		artifact_digest: dig2
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig2 := sign_pkg(pub_key, pkg2_u)!
+	defer {
+		unsafe { sig2.free() }
+	}
+	pkg2 := ReleasePackage{
+		...pkg2_u
+		signature: sig2
+	}
+
+	pkg3_u := ReleasePackage{
+		version:         SemVer{1, 2, 0}
+		security_epoch:  3
+		artifact_digest: dig3
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig3 := sign_pkg(pub_key, pkg3_u)!
+	defer {
+		unsafe { sig3.free() }
+	}
+	pkg3 := ReleasePackage{
+		...pkg3_u
+		signature: sig3
+	}
+
+	mut smtx := &sync.Mutex{}
+	smtx.init()
+	mut stop := &UpdaterStopFlag{
+		mtx: smtx
+	}
+	mut r0 := &UpdaterReaderArgs{
+		upd:  upd
+		stop: stop
+	}
+	mut r1 := &UpdaterReaderArgs{
+		upd:  upd
+		stop: stop
+	}
+	defer {
+		smtx.destroy()
+		unsafe {
+			free(smtx)
+			free(stop)
+			free(r0)
+			free(r1)
+		}
+	}
+	t0 := spawn updater_reader_worker(r0)
+	t1 := spawn updater_reader_worker(r1)
+	readers_ready := wait_updater_readers_ready(mut stop, 2)
+
+	mut ctx := bctx.background()
+	mut inst2_ok := true
+	upd.install(mut ctx, pkg2, art2) or {
+		errors.destroy_error(err)
+		inst2_ok = false
+	}
+	mut inst3_ok := true
+	upd.install(mut ctx, pkg3, art3) or {
+		errors.destroy_error(err)
+		inst3_ok = false
+	}
+	mut rec_ok := true
+	if _ := upd.recover() {
+	} else {
+		errors.destroy_error(err)
+		rec_ok = false
+	}
+
+	smtx.lock()
+	stop.done = true
+	smtx.unlock()
+	t0.wait()
+	t1.wait()
+
+	assert readers_ready
+	assert inst2_ok && inst3_ok && rec_ok
+	assert r0.ok && r1.ok
+	assert r0.reads > 0 && r1.reads > 0
+	assert upd.current_version() == SemVer{1, 2, 0}
+	assert upd.current_epoch() == 3
+	assert upd.highest_epoch() == 3
+	assert upd.state() == .committed
 }

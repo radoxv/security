@@ -390,3 +390,164 @@ fn test_hs256_exact_exp_zero_skew_and_retired_key_verify_only() ! {
 	}
 	assert c_ok.sub == 'alice'
 }
+
+struct SessionWorkerArgs {
+mut:
+	store  &SessionStore = unsafe { nil }
+	claims &Claims       = unsafe { nil }
+	iters  int
+	ok     bool
+}
+
+fn session_store_worker(args &SessionWorkerArgs) {
+	mut a := unsafe { args }
+	for i := 0; i < a.iters; i++ {
+		sid := a.store.create(a.claims, 60) or {
+			errors.destroy_error(err)
+			return
+		}
+		st1 := a.store.status(sid) or {
+			unsafe { sid.free() }
+			errors.destroy_error(err)
+			return
+		}
+		if st1 != .active {
+			unsafe { sid.free() }
+			return
+		}
+		mut id := a.store.require_active(sid) or {
+			unsafe { sid.free() }
+			errors.destroy_error(err)
+			return
+		}
+		valid_sub := id.subject() == 'alice'
+		id.destroy()
+		if !valid_sub {
+			unsafe { sid.free() }
+			return
+		}
+		a.store.revoke(sid) or {
+			unsafe { sid.free() }
+			errors.destroy_error(err)
+			return
+		}
+		st2 := a.store.status(sid) or {
+			unsafe { sid.free() }
+			errors.destroy_error(err)
+			return
+		}
+		unsafe { sid.free() }
+		if st2 != .revoked {
+			return
+		}
+	}
+	a.ok = true
+}
+
+fn test_session_store_concurrent_create_check_revoke_tsan() ! {
+	wall := clock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
+	mut mc := clock.new_manual_clock(wall, 1_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+
+	mut key := make_test_hmac_key()!
+	defer {
+		key.destroy()
+	}
+	tok := sign_hs256_token(ClaimsInput{
+		key_id:   'kid-hs256-1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		jti:      'jti-sess-conc'
+		exp_unix: 1_700_000_500
+	}, &key, 1024)!
+	defer {
+		unsafe { tok.free() }
+	}
+	iss := ['https://idp.acme.test']
+	algs := [TokenAlg.hs256]
+	defer {
+		unsafe {
+			(&array(&iss)).free()
+			algs.free()
+		}
+	}
+	mut v := new_token_verifier(VerifierConfig{
+		allowed_issuers:    iss
+		expected_audience:  'api.acme.test'
+		allowed_algs:       algs
+		max_clock_skew_sec: 10
+		max_token_bytes:    1024
+		require_nonce:      false
+		require_jti:        true
+		clock:              clk
+	})!
+	defer {
+		v.destroy()
+	}
+	mut claims := &Claims{}
+	claims_val := v.verify_hs256(tok, 'https://idp.acme.test', &key, '') or {
+		unsafe { free(claims) }
+		return err
+	}
+	unsafe {
+		*claims = claims_val
+	}
+	defer {
+		claims.destroy()
+		unsafe { free(claims) }
+	}
+
+	mut store := &SessionStore{}
+	store_val := new_session_store(SessionStoreConfig{
+		max_sessions:    64
+		default_ttl_sec: 60
+		clock:           clk
+		entropy:         primitives.system_entropy()
+	}) or {
+		unsafe { free(store) }
+		return err
+	}
+	unsafe {
+		*store = store_val
+	}
+	defer {
+		store.destroy()
+		unsafe { free(store) }
+	}
+
+	mut w0 := &SessionWorkerArgs{
+		store:  store
+		claims: claims
+		iters:  12
+	}
+	mut w1 := &SessionWorkerArgs{
+		store:  store
+		claims: claims
+		iters:  12
+	}
+	mut w2 := &SessionWorkerArgs{
+		store:  store
+		claims: claims
+		iters:  12
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn session_store_worker(w0)
+	t1 := spawn session_store_worker(w1)
+	t2 := spawn session_store_worker(w2)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert w0.ok && w1.ok && w2.ok
+}

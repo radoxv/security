@@ -364,3 +364,129 @@ fn test_secret_store_with_external_provider_authoritative_and_fail_closed() {
 	store.revoke_all_versions(actor, 'api_key')!
 	assert vst.delete_calls == 1
 }
+
+struct SecretWorkerArgs {
+mut:
+	store &SecretStore = unsafe { nil }
+	name  string
+	iters int
+	ok    bool
+}
+
+fn secret_store_worker(args &SecretWorkerArgs) {
+	mut a := unsafe { args }
+	actor := make_actor('t-conc')
+	mut v1 := [u8(0x31), 0x32, 0x33, 0x34]
+	mut v2 := [u8(0x41), 0x42, 0x43, 0x44]
+	defer {
+		unsafe {
+			v1.free()
+			v2.free()
+		}
+	}
+	ver1 := a.store.put(actor, a.name, v1) or {
+		errors.destroy_error(err)
+		return
+	}
+	if ver1 != 1 {
+		return
+	}
+	for i := 0; i < a.iters; i++ {
+		rot_ver := a.store.rotate(actor, a.name, v2) or {
+			errors.destroy_error(err)
+			return
+		}
+		mut got := a.store.get(actor, a.name) or {
+			errors.destroy_error(err)
+			return
+		}
+		got_len := got.len()
+		got.destroy()
+		if got_len != 4 {
+			return
+		}
+		mut m := a.store.meta(actor, a.name) or {
+			errors.destroy_error(err)
+			return
+		}
+		act := m.active_version
+		m.destroy()
+		if act != rot_ver {
+			return
+		}
+		_ = a.store.rollback(actor, a.name, rot_ver - 1) or {
+			errors.destroy_error(err)
+			return
+		}
+	}
+	a.store.revoke_all_versions(actor, a.name) or {
+		errors.destroy_error(err)
+		return
+	}
+	a.ok = true
+}
+
+fn test_secret_store_concurrent_put_rotate_get_meta_tsan() ! {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+
+	mut store := &SecretStore{}
+	store_val := new_secret_store(SecretStoreConfig{
+		max_secrets:             8
+		max_versions_per_secret: 4
+		max_secret_bytes:        32
+		rollback_policy:         .allow_previous_version
+		allowed_tenant:          't-conc'
+		clock:                   clk_ref
+		redactor:                red_ref
+	}) or {
+		unsafe { free(store) }
+		return err
+	}
+	unsafe {
+		*store = store_val
+	}
+	defer {
+		store.destroy()
+		unsafe { free(store) }
+	}
+
+	mut w0 := &SecretWorkerArgs{
+		store: store
+		name:  'sec-a'
+		iters: 12
+	}
+	mut w1 := &SecretWorkerArgs{
+		store: store
+		name:  'sec-b'
+		iters: 12
+	}
+	mut w2 := &SecretWorkerArgs{
+		store: store
+		name:  'sec-c'
+		iters: 12
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn secret_store_worker(w0)
+	t1 := spawn secret_store_worker(w1)
+	t2 := spawn secret_store_worker(w2)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert w0.ok && w1.ok && w2.ok
+}

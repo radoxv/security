@@ -4,7 +4,11 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- **TSan & CI:** add concurrent `spawn` TSan tests across `security.capabilities`,
+  `security.secrets`, `security.identity`, `security.sandbox`, `security.updates`,
+  and `security.privacy_compute` (alongside existing `AuditLog`, `NonceGuard`, and
+  `ConsentStore` concurrent tests), add a fail-closed `make tsan` target, and enable
+  `run_tsan: true` in CI.
 
 ## 0.1.0
 

@@ -17,7 +17,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -59,6 +59,19 @@ lsan: vmod-shim
 		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -gc none -cc gcc -cflags '-O0 -fsanitize=address,leak,undefined' -o "$$out" "$$dir"; \
 		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23 \
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$out" >/dev/null; \
+	done
+
+# Run concurrent test binaries under Linux GCC ThreadSanitizer (-gc none).
+tsan: vmod-shim
+	@mkdir -p .build/tsan
+	@for f in security_test.v primitives/primitives_test.v capabilities/capabilities_test.v secrets/secrets_test.v identity/identity_test.v sandbox/sandbox_test.v updates/updates_test.v privacy/privacy_test.v privacy_compute/privacy_compute_test.v; do \
+		test -f "$$f" || { echo "missing required TSan test file: $$f" >&2; exit 1; }; \
+		slug="$${f%.v}"; \
+		slug="$${slug//\//_}"; \
+		out=".build/tsan/$$slug"; \
+		echo "[tsan] $$f"; \
+		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -skip-running -gc none -cc gcc -cflags '-O1 -g -fno-omit-frame-pointer -fsanitize=thread' -o "$$out" "$$f"; \
+		setarch "$$(uname -m)" -R env TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 "$$out"; \
 	done
 
 # Verify external VMODULES consumer can import security + all 14 submodules
