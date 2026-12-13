@@ -340,3 +340,142 @@ fn test_effective_policy_narrowed_to_manifest_requests() ! {
 	assert st.saw_mount_mode == .read_only
 	assert st.saw_hc_count == 1
 }
+
+struct SerializedRunCounter {
+mut:
+	calls int
+}
+
+fn counting_mock_run(self voidptr, mut ctx bctx.Context, manifest PluginManifest, artifact_bytes []u8, policy EffectiveSandboxPolicy, input []u8, mut dst []u8) !ProviderRunResult {
+	_ = ctx
+	_ = manifest
+	_ = artifact_bytes
+	_ = policy
+	// Unsynchronized increment intentionally verifies Sandbox.mtx serializes provider.run_fn under TSan.
+	mut st := unsafe { &SerializedRunCounter(self) }
+	st.calls++
+	n := if input.len <= dst.len { input.len } else { dst.len }
+	for i := 0; i < n; i++ {
+		dst[i] = input[i]
+	}
+	return ProviderRunResult{
+		outcome:           .exited_ok
+		exit_code:         0
+		output_len:        n
+		wall_elapsed_ms:   1
+		memory_peak_bytes: 1024
+		fuel_consumed:     10
+	}
+}
+
+struct SandboxWorkerArgs {
+mut:
+	sb    &Sandbox = unsafe { nil }
+	art   []u8
+	dig   inspect.Digest
+	iters int
+	ok    bool
+}
+
+fn sandbox_concurrent_worker(args &SandboxWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	mut inp := [u8(0x11), 0x22]
+	defer {
+		unsafe { inp.free() }
+	}
+	manifest := PluginManifest{
+		name:             'conc-plug'
+		abi_version:      1
+		artifact_digest:  a.dig
+		required_backend: .os_process_cgroups
+		needs_network:    false
+	}
+	for i := 0; i < a.iters; i++ {
+		mut rep := a.sb.run(mut ctx, manifest, a.art, inp) or {
+			errors.destroy_error(err)
+			return
+		}
+		valid := rep.is_valid() && rep.output.len == 2 && rep.output[0] == 0x11
+		rep.destroy()
+		if !valid {
+			return
+		}
+	}
+	a.ok = true
+}
+
+fn test_sandbox_concurrent_run_tsan() ! {
+	mut cnt := &SerializedRunCounter{}
+	defer {
+		unsafe { free(cnt) }
+	}
+	prov := IsolationProviderRef{
+		self:                  voidptr(cnt)
+		name:                  'serialized-mock'
+		backend:               .os_process_cgroups
+		enforces_os_isolation: true
+		supports_policy_fn:    mock_supports
+		run_fn:                counting_mock_run
+	}
+	mut sb := &Sandbox{}
+	sb_val := new_sandbox(SandboxConfig{
+		backend:          .os_process_cgroups
+		limits:           valid_limits()
+		egress:           EgressPolicy{
+			mode: .deny_all
+		}
+		tcb_boundary:     'linux-ns-cgroup-v2'
+		enforcement_mode: .os_enforced_required
+	}, prov) or {
+		unsafe { free(sb) }
+		return err
+	}
+	unsafe {
+		*sb = sb_val
+	}
+	defer {
+		sb.destroy()
+		unsafe { free(sb) }
+	}
+	art := [u8(0xde), 0xad, 0xbe, 0xef]
+	defer {
+		unsafe { art.free() }
+	}
+	dig := inspect.sha256_bytes(art)
+
+	mut w0 := &SandboxWorkerArgs{
+		sb:    sb
+		art:   art
+		dig:   dig
+		iters: 16
+	}
+	mut w1 := &SandboxWorkerArgs{
+		sb:    sb
+		art:   art
+		dig:   dig
+		iters: 16
+	}
+	mut w2 := &SandboxWorkerArgs{
+		sb:    sb
+		art:   art
+		dig:   dig
+		iters: 16
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn sandbox_concurrent_worker(w0)
+	t1 := spawn sandbox_concurrent_worker(w1)
+	t2 := spawn sandbox_concurrent_worker(w2)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert w0.ok && w1.ok && w2.ok
+	assert cnt.calls == 48
+}

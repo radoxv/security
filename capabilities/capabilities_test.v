@@ -231,3 +231,127 @@ fn test_file_read_and_network_egress_capabilities() ! {
 		errors.destroy_error(err)
 	}
 }
+
+struct CapWorkerArgs {
+mut:
+	reg   &CapabilityRegistry = unsafe { nil }
+	root  CapabilityToken
+	scope string
+	iters int
+	ok    bool
+}
+
+fn cap_concurrent_worker(args &CapWorkerArgs) {
+	mut a := unsafe { args }
+	for i := 0; i < a.iters; i++ {
+		child := a.reg.delegate(a.root, CapabilitySpec{
+			scope:           a.scope
+			tenant_id:       'acme'
+			rights:          right_read
+			expires_at_unix: 1700000150
+		}) or {
+			errors.destroy_error(err)
+			return
+		}
+		a.reg.check(child, right_read, a.scope) or {
+			errors.destroy_error(err)
+			return
+		}
+		rev_before := a.reg.is_revoked(child) or {
+			errors.destroy_error(err)
+			return
+		}
+		if rev_before {
+			return
+		}
+		cnt := a.reg.revoke(child) or {
+			errors.destroy_error(err)
+			return
+		}
+		if cnt != 1 {
+			return
+		}
+		rev_after := a.reg.is_revoked(child) or {
+			errors.destroy_error(err)
+			return
+		}
+		if !rev_after {
+			return
+		}
+	}
+	a.ok = true
+}
+
+fn is_cap_revoked_checked(mut r CapabilityRegistry, tok CapabilityToken) bool {
+	rev := r.is_revoked(tok) or {
+		errors.destroy_error(err)
+		return false
+	}
+	return rev
+}
+
+fn test_capability_registry_concurrent_delegate_check_revoke_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut reg := &CapabilityRegistry{}
+	reg_val := new_registry(RegistryConfig{
+		max_capabilities:     64
+		max_delegation_depth: 3
+		clock:                clk
+	}) or {
+		unsafe { free(reg) }
+		return err
+	}
+	unsafe {
+		*reg = reg_val
+	}
+	defer {
+		reg.destroy()
+		unsafe { free(reg) }
+	}
+	root := reg.issue_root(CapabilitySpec{
+		scope:           '/srv/data'
+		tenant_id:       'acme'
+		rights:          right_read | right_delegate
+		expires_at_unix: 1700000200
+	})!
+
+	mut w0 := &CapWorkerArgs{
+		reg:   reg
+		root:  root
+		scope: '/srv/data/w0'
+		iters: 15
+	}
+	mut w1 := &CapWorkerArgs{
+		reg:   reg
+		root:  root
+		scope: '/srv/data/w1'
+		iters: 15
+	}
+	mut w2 := &CapWorkerArgs{
+		reg:   reg
+		root:  root
+		scope: '/srv/data/w2'
+		iters: 15
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn cap_concurrent_worker(w0)
+	t1 := spawn cap_concurrent_worker(w1)
+	t2 := spawn cap_concurrent_worker(w2)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert w0.ok && w1.ok && w2.ok
+	assert reg.revoke(root)! == 1
+	assert is_cap_revoked_checked(mut reg, root)
+}

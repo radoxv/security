@@ -203,3 +203,82 @@ fn test_privacy_budget_overflow_and_sub_nano_delta() ! {
 		errors.destroy_error(err)
 	}
 }
+
+struct BudgetWorkerArgs {
+mut:
+	budget &PrivacyBudget = unsafe { nil }
+	iters  int
+	ok     bool
+}
+
+fn privacy_budget_worker(args &BudgetWorkerArgs) {
+	mut a := unsafe { args }
+	for i := 0; i < a.iters; i++ {
+		a.budget.spend_sequential(0.05, 0.00001) or {
+			errors.destroy_error(err)
+			return
+		}
+		_ = a.budget.spent_epsilon()
+		_ = a.budget.remaining_epsilon()
+		_ = a.budget.spent_delta()
+		_ = a.budget.remaining_delta()
+		_ = a.budget.is_exhausted()
+	}
+	a.ok = true
+}
+
+fn test_privacy_budget_concurrent_spend_and_queries_tsan() ! {
+	mut b := &PrivacyBudget{}
+	b_val := new_privacy_budget(PrivacyBudgetConfig{
+		max_epsilon: 10.0
+		max_delta:   0.01
+	}) or {
+		unsafe { free(b) }
+		return err
+	}
+	unsafe {
+		*b = b_val
+	}
+	defer {
+		b.destroy()
+		unsafe { free(b) }
+	}
+	mut w0 := &BudgetWorkerArgs{
+		budget: b
+		iters:  25
+	}
+	mut w1 := &BudgetWorkerArgs{
+		budget: b
+		iters:  25
+	}
+	mut w2 := &BudgetWorkerArgs{
+		budget: b
+		iters:  25
+	}
+	mut w3 := &BudgetWorkerArgs{
+		budget: b
+		iters:  25
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+			free(w3)
+		}
+	}
+	t0 := spawn privacy_budget_worker(w0)
+	t1 := spawn privacy_budget_worker(w1)
+	t2 := spawn privacy_budget_worker(w2)
+	t3 := spawn privacy_budget_worker(w3)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+	t3.wait()
+
+	assert w0.ok && w1.ok && w2.ok && w3.ok
+	assert math.abs(b.spent_epsilon() - 5.0) < 1e-9
+	assert math.abs(b.remaining_epsilon() - 5.0) < 1e-9
+	assert math.abs(b.spent_delta() - 0.001) < 1e-12
+	assert !b.is_exhausted()
+}
