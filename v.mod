@@ -1,7 +1,7 @@
 Module {
 	name: 'security'
 	description: 'Explicit-policy V security library: capabilities, ABAC/RBAC authorization policy, cryptographic primitives and PQC/CBOM agility, secret vaulting, OIDC/JWT identity, fail-closed sandbox isolation, provenance, RATS remote attestation, journaled signed updates, vulnerability/VEX triage, privacy governance, and privacy-preserving compute adapters'
-	version: '0.1.0'
+	version: '0.2.0'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/security'

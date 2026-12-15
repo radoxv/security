@@ -35,7 +35,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `security` | `Principal` (only when `owned`, e.g. from `clone()`/`new_owned_principal()`/`Identity.to_principal()`), `Decision`, `AuditEntry`, `AuditLog` |
 | `security.primitives` | `NonceGuard`, `Key` |
 | `security.pqc` | `ParsedKeyContainer`, `KemEncapOutput` |
-| `security.inventory` | `CryptoInventory`, `MigrationPlan` |
+| `security.inventory` | `CryptoInventory`, `InventoryDiff`, `MigrationPlan` |
 | `security.secrets` | `SecretBytes`, `SecretMeta`, `SecretStore`, `SecretRedactor` |
 | `security.identity` | `TokenHeader`, `Identity`, `Claims`, `TokenVerifier`, `SessionStore` |
 | `security.capabilities` | `CapabilityRegistry`, `FileReadCapability`, `NetworkEgressCapability` |
@@ -86,5 +86,6 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
   `RetentionRegistry`, `PrivacyBudget`) synchronize concurrent calls while
   alive; callers must still ensure no concurrent calls overlap `destroy()`.
 - Immutable initialized objects (`PolicySet`, `TokenVerifier`, `VulnerabilityDb`,
-  `CryptoInventory`) are safe for concurrent read-only queries while alive.
+  `CryptoInventory`, `InventoryDiff`, `PrivacyPolicy`) are safe for concurrent
+  read-only queries while alive.
 - Zero background threads and zero global mutable state exist in the library.

@@ -30,7 +30,7 @@ canonical policy evaluation lives in `security.policy`.
 
 ## Public Types & Functions
 
-- `pub const version = '0.1.0'`
+- `pub const version = '0.2.0'`
 - Enums (`.unset` first): `DecisionEffect { unset, allow, deny }`, `DecisionReason`, `AuditSeverity`.
 - `Principal { subject, issuer, tenant_id, roles }` (`validate() !`, `clone()`, `destroy()`).
 - `ResourceRef { kind, tenant_id, path }` (`validate() !` rejects `..`, NUL, control bytes).
