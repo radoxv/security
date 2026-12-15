@@ -5,7 +5,15 @@ import codec.json
 import drift_v
 import inspect
 import security.inventory
+import security.primitives
 import x.json2
+
+fn make_inv_digest(tag string) inspect.Digest {
+	b := tag.bytes()
+	d := inspect.sha256_bytes(b)
+	unsafe { b.free() }
+	return d
+}
 
 fn make_inv_sample_project() !inspect.Project {
 	src := 'module app
@@ -53,6 +61,7 @@ fn run_inventory_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut bool_out := false
 	mut bool_sec := false
 	mut text_out := ''
+	mut text_out_owned := false
 	mut hex_out := ''
 	observed_writes := []string{}
 
@@ -135,6 +144,7 @@ fn run_inventory_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			exh_v := root.get('exhaustive') or { return error('missing exhaustive') }
 			unknowns_v := root.get('unknown_assets') or { return error('missing unknown_assets') }
 			text_out = schema_v.as_string()!.clone()
+			text_out_owned = true
 			bool_out = exh_v.as_bool()! == false
 			bool_sec = unknowns_v.len() == 1
 		}
@@ -204,6 +214,346 @@ fn run_inventory_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'inv_diff_identical_and_empty' {
+			dig := make_inv_digest('drift-diff-empty')
+			lim := inventory.InventoryLimits{
+				max_assets:     16
+				max_unknowns:   16
+				max_json_bytes: 8192
+			}
+			mut e1 := inventory.new_inventory(dig, []inventory.CryptoAsset{}, []inventory.UnknownAsset{},
+				lim)!
+			defer {
+				e1.destroy()
+			}
+			mut e2 := inventory.new_inventory(dig, []inventory.CryptoAsset{}, []inventory.UnknownAsset{},
+				lim)!
+			defer {
+				e2.destroy()
+			}
+			mut de := inventory.diff_inventories(&e1, &e2)!
+			defer {
+				de.destroy()
+			}
+			a_fwd := [
+				inventory.CryptoAsset{
+					path:            'z.v'
+					line:            10
+					symbol:          'crypto.md5'
+					algorithm:       primitives.AlgorithmId.legacy_md5
+					role:            .hash
+					quantum_status:  .legacy_broken
+					source_evidence: 'import'
+				},
+				inventory.CryptoAsset{
+					path:            'a.v'
+					line:            2
+					symbol:          'crypto.ed25519'
+					algorithm:       primitives.AlgorithmId.ed25519
+					role:            .signature
+					quantum_status:  .quantum_vulnerable
+					source_evidence: 'import'
+				},
+			]
+			a_rev := [a_fwd[1], a_fwd[0]]
+			u_list := [
+				inventory.UnknownAsset{
+					path:   'ffi.v'
+					line:   4
+					symbol: 'C.EVP_DigestInit_ex'
+					reason: 'external C FFI crypto declaration'
+				},
+			]
+			defer {
+				unsafe {
+					(&array(&a_fwd)).free()
+					(&array(&a_rev)).free()
+					(&array(&u_list)).free()
+				}
+			}
+			mut inv1 := inventory.new_inventory(dig, a_fwd, u_list, lim)!
+			defer {
+				inv1.destroy()
+			}
+			mut inv2 := inventory.new_inventory(dig, a_rev, u_list, lim)!
+			defer {
+				inv2.destroy()
+			}
+			mut di := inventory.diff_inventories(&inv1, &inv2)!
+			defer {
+				di.destroy()
+			}
+			int_out = i64(di.unchanged_asset_count())
+			int_sec = i64(di.unchanged_unknown_count())
+			bool_out = de.is_empty() && di.is_empty()
+			bool_sec = inv1.asset_at(0)!.path == 'z.v' && inv2.asset_at(0)!.path == 'a.v'
+		}
+		'inv_diff_add_remove_provenance' {
+			dig := make_inv_digest('drift-diff-prov')
+			lim := inventory.InventoryLimits{
+				max_assets:     16
+				max_unknowns:   16
+				max_json_bytes: 8192
+			}
+			ab := [
+				inventory.CryptoAsset{
+					path:            'keep.v'
+					line:            1
+					symbol:          'crypto.sha256'
+					algorithm:       primitives.AlgorithmId.sha256
+					role:            .hash
+					quantum_status:  .quantum_safe
+					source_evidence: 'import'
+				},
+				inventory.CryptoAsset{
+					path:            'prov.v'
+					line:            5
+					symbol:          'crypto.ed25519'
+					algorithm:       primitives.AlgorithmId.ed25519
+					role:            .signature
+					quantum_status:  .quantum_vulnerable
+					source_evidence: 'import'
+				},
+				inventory.CryptoAsset{
+					path:            'gone.v'
+					line:            8
+					symbol:          'crypto.md5'
+					algorithm:       primitives.AlgorithmId.legacy_md5
+					role:            .hash
+					quantum_status:  .legacy_broken
+					source_evidence: 'import'
+				},
+			]
+			aa := [
+				inventory.CryptoAsset{
+					path:            'keep.v'
+					line:            1
+					symbol:          'crypto.sha256'
+					algorithm:       primitives.AlgorithmId.sha256
+					role:            .hash
+					quantum_status:  .quantum_safe
+					source_evidence: 'import'
+				},
+				inventory.CryptoAsset{
+					path:            'prov.v'
+					line:            5
+					symbol:          'crypto.ed25519'
+					algorithm:       primitives.AlgorithmId.ed25519
+					role:            .signature
+					quantum_status:  .quantum_vulnerable
+					source_evidence: 'call'
+				},
+				inventory.CryptoAsset{
+					path:            'added.v'
+					line:            3
+					symbol:          'ml_kem_768'
+					algorithm:       primitives.AlgorithmId.ml_kem_768
+					role:            .kem
+					quantum_status:  .quantum_safe
+					source_evidence: 'call'
+				},
+			]
+			ub := [
+				inventory.UnknownAsset{
+					path:   'ffi.v'
+					line:   7
+					symbol: 'C.EVP_DigestInit_ex'
+					reason: 'external C FFI crypto declaration'
+				},
+			]
+			ua := [
+				inventory.UnknownAsset{
+					path:   'ffi.v'
+					line:   7
+					symbol: 'C.EVP_DigestInit_ex'
+					reason: 'external C FFI crypto call'
+				},
+			]
+			defer {
+				unsafe {
+					(&array(&ab)).free()
+					(&array(&aa)).free()
+					(&array(&ub)).free()
+					(&array(&ua)).free()
+				}
+			}
+			mut inv_b := inventory.new_inventory(dig, ab, ub, lim)!
+			defer {
+				inv_b.destroy()
+			}
+			mut inv_a := inventory.new_inventory(dig, aa, ua, lim)!
+			defer {
+				inv_a.destroy()
+			}
+			mut d := inventory.diff_inventories(&inv_b, &inv_a)!
+			defer {
+				d.destroy()
+			}
+			int_out = i64(d.added_asset_count() + d.added_unknown_count())
+			int_sec = i64(d.removed_asset_count() + d.removed_unknown_count())
+			prov_rem := d.removed_asset_at(1)!
+			prov_add := d.added_asset_at(1)!
+			u_rem := d.removed_unknown_at(0)!
+			u_add := d.added_unknown_at(0)!
+			bool_out = prov_rem.source_evidence == 'import' && prov_add.source_evidence == 'call'
+				&& u_rem.reason == 'external C FFI crypto declaration'
+				&& u_add.reason == 'external C FFI crypto call'
+			bool_sec = d.unchanged_asset_count() == 1 && d.unchanged_unknown_count() == 0
+		}
+		'inv_diff_duplicates_multiplicity' {
+			dig := make_inv_digest('drift-diff-dup')
+			lim := inventory.InventoryLimits{
+				max_assets:     16
+				max_unknowns:   16
+				max_json_bytes: 8192
+			}
+			item_a := inventory.CryptoAsset{
+				path:            'dup.v'
+				line:            9
+				symbol:          'ml_kem_768'
+				algorithm:       primitives.AlgorithmId.ml_kem_768
+				role:            .kem
+				quantum_status:  .quantum_safe
+				source_evidence: 'call'
+			}
+			item_u := inventory.UnknownAsset{
+				path:   'dup.v'
+				line:   11
+				symbol: 'crypto.aes'
+				reason: 'unrecognized crypto import'
+			}
+			ab := [item_a, item_a, item_a]
+			aa := [item_a, item_a, item_a, item_a, item_a]
+			ub := [item_u, item_u]
+			ua := [item_u]
+			defer {
+				unsafe {
+					(&array(&ab)).free()
+					(&array(&aa)).free()
+					(&array(&ub)).free()
+					(&array(&ua)).free()
+				}
+			}
+			mut inv_b := inventory.new_inventory(dig, ab, ub, lim)!
+			defer {
+				inv_b.destroy()
+			}
+			mut inv_a := inventory.new_inventory(dig, aa, ua, lim)!
+			defer {
+				inv_a.destroy()
+			}
+			mut d := inventory.diff_inventories(&inv_b, &inv_a)!
+			defer {
+				d.destroy()
+			}
+			int_out = i64(d.added_asset_count())
+			int_sec = i64(d.removed_unknown_count())
+			bool_out = d.unchanged_asset_count() == 3 && d.removed_asset_count() == 0
+			bool_sec = d.unchanged_unknown_count() == 1 && d.added_unknown_count() == 0
+		}
+		'inv_diff_moves_as_remove_add' {
+			dig := make_inv_digest('drift-diff-move')
+			lim := inventory.InventoryLimits{
+				max_assets:     16
+				max_unknowns:   16
+				max_json_bytes: 8192
+			}
+			ab := [
+				inventory.CryptoAsset{
+					path:            'src/old.v'
+					line:            4
+					symbol:          'crypto.md5'
+					algorithm:       primitives.AlgorithmId.legacy_md5
+					role:            .hash
+					quantum_status:  .legacy_broken
+					source_evidence: 'import'
+				},
+			]
+			aa := [
+				inventory.CryptoAsset{
+					path:            'src/new.v'
+					line:            12
+					symbol:          'crypto.md5'
+					algorithm:       primitives.AlgorithmId.legacy_md5
+					role:            .hash
+					quantum_status:  .legacy_broken
+					source_evidence: 'import'
+				},
+			]
+			ub := [
+				inventory.UnknownAsset{
+					path:   'src/old.v'
+					line:   9
+					symbol: 'crypto.aes'
+					reason: 'unrecognized crypto import'
+				},
+			]
+			ua := [
+				inventory.UnknownAsset{
+					path:   'src/old.v'
+					line:   21
+					symbol: 'crypto.aes'
+					reason: 'unrecognized crypto import'
+				},
+			]
+			defer {
+				unsafe {
+					(&array(&ab)).free()
+					(&array(&aa)).free()
+					(&array(&ub)).free()
+					(&array(&ua)).free()
+				}
+			}
+			mut inv_b := inventory.new_inventory(dig, ab, ub, lim)!
+			defer {
+				inv_b.destroy()
+			}
+			mut inv_a := inventory.new_inventory(dig, aa, ua, lim)!
+			defer {
+				inv_a.destroy()
+			}
+			mut d := inventory.diff_inventories(&inv_b, &inv_a)!
+			defer {
+				d.destroy()
+			}
+			int_out = i64(d.removed_asset_count())
+			int_sec = i64(d.added_asset_count())
+			bool_out = d.infers_rename_identity()
+			rem_a := d.removed_asset_at(0)!
+			add_a := d.added_asset_at(0)!
+			rem_u := d.removed_unknown_at(0)!
+			add_u := d.added_unknown_at(0)!
+			bool_sec = d.removed_unknown_count() == 1 && d.added_unknown_count() == 1
+				&& rem_a.line == 4 && add_a.line == 12 && rem_u.line == 9 && add_u.line == 21
+				&& d.unchanged_asset_count() == 0 && d.unchanged_unknown_count() == 0
+			text_out = '${rem_a.path}->${add_a.path}'
+			text_out_owned = true
+		}
+		'inv_diff_uninitialized' {
+			dig := make_inv_digest('drift-diff-uninit')
+			lim := inventory.InventoryLimits{
+				max_assets:     8
+				max_unknowns:   8
+				max_json_bytes: 4096
+			}
+			mut valid := inventory.new_inventory(dig, []inventory.CryptoAsset{}, []inventory.UnknownAsset{},
+				lim)!
+			defer {
+				valid.destroy()
+			}
+			uninit := inventory.CryptoInventory{}
+			zero_diff := inventory.InventoryDiff{}
+			bool_out = zero_diff.is_empty()
+			if mut d := inventory.diff_inventories(&uninit, &valid) {
+				d.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -227,7 +577,7 @@ fn run_inventory_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			if err_code != '' {
 				err_code.free()
 			}
-			if text_out != '' && text_out != 'md5,ed25519' {
+			if text_out_owned && text_out != '' {
 				text_out.free()
 			}
 		}
@@ -247,6 +597,11 @@ fn test_security_inventory_contract() ! {
 		'scan-uninitialized-project-fails-closed',
 		'scan-asset-limit-exceeded-fails-closed',
 		'invalid-retention-policy-fails-closed',
+		'diff-identical-and-empty-inventories-is-empty',
+		'diff-detects-additions-removals-and-provenance-changes',
+		'diff-preserves-duplicate-multiset-multiplicity',
+		'diff-represents-line-and-path-moves-as-remove-and-add',
+		'diff-uninitialized-inventory-fails-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'security-inventory'

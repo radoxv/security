@@ -465,3 +465,292 @@ fn test_retention_registry_and_deletion_receipt() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_policy_duplicate_rules_preserve_first_match_and_order() ! {
+	// Duplicate field_names in unsorted order: first occurrence MUST win for both
+	// redact_record and classify_schema, while pol.rules preserves original order.
+	rules := [
+		FieldRule{
+			field_name:     'zeta'
+			classification: .sensitive_pii
+			transform:      .drop
+		},
+		FieldRule{
+			field_name:     'alpha'
+			classification: .pii
+			transform:      .pseudonymize
+		},
+		FieldRule{
+			field_name:     'zeta'
+			classification: .public_data
+			transform:      .pass_through
+		},
+		FieldRule{
+			field_name:     'alpha'
+			classification: .internal
+			transform:      .redact
+		},
+		FieldRule{
+			field_name:     'mid'
+			classification: .public_data
+			transform:      .pass_through
+		},
+		FieldRule{
+			field_name:     'alpha'
+			classification: .public_data
+			transform:      .pass_through
+		},
+	]
+	defer {
+		unsafe { (&array(&rules)).free() }
+	}
+	mut pol := new_privacy_policy(PrivacyPolicyConfig{
+		version:           'dup-v1'
+		rules:             rules
+		default_transform: .redact
+		max_fields:        16
+	})!
+	defer {
+		pol.destroy()
+	}
+	// pol.rules order is preserved intact; rule_order holds strictly unique sorted first-match indices.
+	assert pol.rules.len == 6
+	assert pol.rules[0].field_name == 'zeta'
+	assert pol.rules[1].field_name == 'alpha'
+	assert pol.rule_order.len == 3
+	assert pol.rule_order[0] == 1 // 'alpha' -> first index 1
+	assert pol.rule_order[1] == 4 // 'mid' -> index 4
+	assert pol.rule_order[2] == 0 // 'zeta' -> first index 0
+
+	mut red, rref := make_priv_redactor()!
+	defer {
+		red.destroy()
+	}
+	salt := 'dup-salt'.bytes()
+	defer {
+		unsafe { salt.free() }
+	}
+	fields := [
+		RecordField{
+			name:  'zeta'
+			value: 'must-be-dropped'
+		},
+		RecordField{
+			name:  'alpha'
+			value: 'alice@example.org'
+		},
+		RecordField{
+			name:  'mid'
+			value: 'ok-val'
+		},
+		RecordField{
+			name:  'unlisted'
+			value: 'secret-val'
+		},
+	]
+	defer {
+		unsafe { (&array(&fields)).free() }
+	}
+	mut rec := redact_record(fields, &pol, rref, salt)!
+	defer {
+		rec.destroy()
+	}
+	assert rec.fields.len == 3
+	assert rec.fields[0].name == 'alpha'
+	assert rec.fields[0].value.starts_with('pseudo:')
+	assert rec.fields[1].name == 'mid'
+	assert rec.fields[1].value == 'ok-val'
+	assert rec.fields[2].name == 'unlisted'
+	assert rec.fields[2].value == '[REDACTED]'
+	assert rec.max_classification == .pii
+	assert rec.contains_pseudonymized
+	assert !rec.is_anonymized
+
+	specs := [
+		schema.FieldSpec{
+			id:          1
+			name:        'zeta'
+			kind:        .string_t
+			requirement: .optional
+		},
+		schema.FieldSpec{
+			id:          2
+			name:        'alpha'
+			kind:        .string_t
+			requirement: .required
+		},
+		schema.FieldSpec{
+			id:          3
+			name:        'mid'
+			kind:        .string_t
+			requirement: .optional
+		},
+		schema.FieldSpec{
+			id:          4
+			name:        'missing'
+			kind:        .string_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { (&array(&specs)).free() }
+	}
+	mut sc := schema.new_schema('dup_evt', schema.SchemaVersion{ major: 1, minor: 0, patch: 0 },
+		specs, schema.SchemaLimits{
+			max_fields:     8
+			max_name_bytes: 64
+		})!
+	defer {
+		sc.destroy()
+	}
+	cls := classify_schema(&sc, &pol)!
+	defer {
+		unsafe { cls.free() }
+	}
+	assert cls.len == 4
+	assert cls[0] == .sensitive_pii
+	assert cls[1] == .pii
+	assert cls[2] == .public_data
+	assert cls[3] == .confidential
+
+	// Empty policy (R = 0) works cleanly and defaults everything to confidential / default_transform.
+	mut empty_pol := new_privacy_policy(PrivacyPolicyConfig{
+		version:           'empty-v1'
+		rules:             []FieldRule{}
+		default_transform: .drop
+		max_fields:        8
+	})!
+	assert empty_pol.rule_order.len == 0
+	mut empty_rec := redact_record(fields, &empty_pol, rref, salt)!
+	assert empty_rec.fields.len == 0
+	assert empty_rec.max_classification == .public_data
+	empty_rec.destroy()
+	empty_pol.destroy()
+	empty_pol.destroy()
+}
+
+fn policy_read_worker(pol &PrivacyPolicy, sc &schema.Schema, rref observe.RedactorRef, rounds int) int {
+	fields := [
+		RecordField{
+			name:  'email'
+			value: 'worker@example.org'
+		},
+		RecordField{
+			name:  'region'
+			value: 'eu'
+		},
+		RecordField{
+			name:  'unlisted'
+			value: 'raw'
+		},
+	]
+	defer {
+		unsafe { (&array(&fields)).free() }
+	}
+	salt := 'tsan-salt'.bytes()
+	defer {
+		unsafe { salt.free() }
+	}
+	for _ in 0 .. rounds {
+		mut rec := redact_record(fields, pol, rref, salt) or {
+			errors.destroy_error(err)
+			return 1
+		}
+		ok_rec := rec.fields.len == 3 && rec.contains_pseudonymized && !rec.is_anonymized
+			&& rec.max_classification == .pii
+		rec.destroy()
+		if !ok_rec {
+			return 2
+		}
+		cls := classify_schema(sc, pol) or {
+			errors.destroy_error(err)
+			return 3
+		}
+		ok_cls := cls.len == 2 && cls[0] == .pii && cls[1] == .confidential
+		unsafe { cls.free() }
+		if !ok_cls {
+			return 4
+		}
+	}
+	return 0
+}
+
+fn test_policy_indexed_lookup_concurrent_tsan() ! {
+	rules := [
+		FieldRule{
+			field_name:     'region'
+			classification: .public_data
+			transform:      .pass_through
+		},
+		FieldRule{
+			field_name:     'email'
+			classification: .pii
+			transform:      .pseudonymize
+		},
+		FieldRule{
+			field_name:     'email'
+			classification: .public_data
+			transform:      .pass_through
+		},
+	]
+	defer {
+		unsafe { (&array(&rules)).free() }
+	}
+	mut pol := &PrivacyPolicy{}
+	unsafe {
+		*pol = new_privacy_policy(PrivacyPolicyConfig{
+			version:           'tsan-v1'
+			rules:             rules
+			default_transform: .redact
+			max_fields:        8
+		})!
+	}
+	defer {
+		pol.destroy()
+		unsafe { free(pol) }
+	}
+	specs := [
+		schema.FieldSpec{
+			id:          1
+			name:        'email'
+			kind:        .string_t
+			requirement: .required
+		},
+		schema.FieldSpec{
+			id:          2
+			name:        'unlisted'
+			kind:        .string_t
+			requirement: .optional
+		},
+	]
+	defer {
+		unsafe { (&array(&specs)).free() }
+	}
+	mut sc := &schema.Schema{}
+	unsafe {
+		*sc = schema.new_schema('tsan_evt', schema.SchemaVersion{ major: 1, minor: 0, patch: 0 },
+			specs, schema.SchemaLimits{
+				max_fields:     8
+				max_name_bytes: 64
+			})!
+	}
+	defer {
+		sc.destroy()
+		unsafe { free(sc) }
+	}
+	mut red, rref := make_priv_redactor()!
+	defer {
+		red.destroy()
+	}
+	mut threads := []thread int{cap: 4}
+	unsafe { threads.flags.set(.noslices) }
+	defer {
+		unsafe { threads.free() }
+	}
+	for _ in 0 .. 4 {
+		threads << spawn policy_read_worker(pol, sc, rref, 16)
+	}
+	for t in threads {
+		assert t.wait() == 0
+	}
+}

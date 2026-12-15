@@ -41,5 +41,6 @@ is never anonymization.
 
 ## Invariants & Boundaries
 
-- **Pseudonymization != anonymization:** any record with a pseudonymized field sets `contains_pseudonymized = true` and `is_anonymized = false`, and `check_export` rejects exporting pseudonymized data under `.public_export`.
+- **Pseudonymization != anonymization:** any record with a pseudonymized field sets `contains_pseudonymized = true` and `is_anonymized = false`, and `authorize_export` rejects exporting pseudonymized data under `.public_export`.
 - `PrivacyPolicy.default_transform` must be `.redact` or `.drop` so unclassified fields never leak through.
+- `new_privacy_policy` precompiles an internal sorted index over `FieldRule.field_name` (keeping strictly the first occurrence on duplicate names) so `redact_record` and `classify_schema` resolve rules in `O(log R)` while preserving original `pol.rules` order and exact first-match semantics without indexing sensitive field values.

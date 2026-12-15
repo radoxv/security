@@ -4,11 +4,30 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
-- **TSan & CI:** add concurrent `spawn` TSan tests across `security.capabilities`,
-  `security.secrets`, `security.identity`, `security.sandbox`, `security.updates`,
-  and `security.privacy_compute` (alongside existing `AuditLog`, `NonceGuard`, and
-  `ConsentStore` concurrent tests), add a fail-closed `make tsan` target, and enable
-  `run_tsan: true` in CI.
+## 0.2.0
+
+- **`security.inventory`:** add deterministic `O(N log N)` sort-merge
+  differential comparison (`diff_inventories`, `InventoryDiff`, `new_inventory`,
+  `CryptoAsset.validate`, and `UnknownAsset.validate`) over local sorted index
+  arrays without mutating input snapshots, keyed on full canonical fields
+  (including `source_evidence` for `CryptoAsset` and `reason` for
+  `UnknownAsset`), preserving exact multiset duplicate multiplicity, explicitly
+  representing path/line moves and renames as canonical `(removed, added)` pairs
+  (`infers_rename_identity() == false`), and releasing all owned records via
+  idempotent `destroy()` under `-gc none`.
+- **`security.privacy`:** precompile a sorted, deduplicated first-match
+  `FieldRule` index (`rule_order []int`) in `new_privacy_policy` and switch
+  `redact_record` / `classify_schema` lookups from linear scan to `O(log R)`
+  binary search while preserving original `pol.rules` order, bit-exact
+  first-match precedence on duplicate `field_name` entries, and zero-leak
+  idempotent `PrivacyPolicy.destroy()` under `-gc none`.
+- **TSan & CI:** add concurrent `spawn` TSan tests across `security.inventory`,
+  `security.capabilities`, `security.secrets`, `security.identity`,
+  `security.sandbox`, `security.updates`, `security.privacy`, and
+  `security.privacy_compute` (alongside existing `AuditLog`, `NonceGuard`, and
+  `ConsentStore` concurrent tests), add a fail-closed `make tsan` target, enable
+  `run_tsan: true` in CI, sync ecosystem dependency pins, and enable
+  `attach_drift_evidence: true` in release automation.
 
 ## 0.1.0
 

@@ -150,8 +150,8 @@ evaluation and redacted hash-chained audit logs (verified leak-free under
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (15 contracts / 144
-cases, all owner-approved).
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (15 contracts / 149
+cases, owner-governed via DRIFT).
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check     # local verification gate (excludes TSan)

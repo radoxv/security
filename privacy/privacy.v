@@ -106,6 +106,7 @@ pub struct PrivacyPolicy {
 mut:
 	ver               string
 	rules             []FieldRule
+	rule_order        []int
 	default_transform FieldTransform
 	max_fields        int
 	initialized       bool
@@ -115,10 +116,157 @@ fn clone_str(s string) string {
 	return s.clone()
 }
 
-fn find_field_rule(rules []FieldRule, name string) (FieldRule, bool) {
-	for r in rules {
-		if r.field_name == name {
-			return r, true
+const rule_sort_run = 16
+
+fn compare_rule_index(rules []FieldRule, a int, b int) int {
+	na := rules[a].field_name
+	nb := rules[b].field_name
+	if na < nb {
+		return -1
+	}
+	if na > nb {
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+fn merge_rule_run(rules []FieldRule, src []int, mut dst []int, left int, mid int, right int) {
+	if mid >= right || compare_rule_index(rules, src[mid - 1], src[mid]) <= 0 {
+		for k := left; k < right; k++ {
+			dst[k] = src[k]
+		}
+		return
+	}
+	mut i := left
+	mut j := mid
+	mut k := left
+	for i < mid && j < right {
+		if compare_rule_index(rules, src[i], src[j]) <= 0 {
+			dst[k] = src[i]
+			i++
+		} else {
+			dst[k] = src[j]
+			j++
+		}
+		k++
+	}
+	for i < mid {
+		dst[k] = src[i]
+		i++
+		k++
+	}
+	for j < right {
+		dst[k] = src[j]
+		j++
+		k++
+	}
+}
+
+// build_rule_order sorts rule indices by (field_name, original_index) and retains only
+// the first rule for duplicate field_names so O(log R) lookup preserves first-match precedence.
+fn build_rule_order(rules []FieldRule) []int {
+	n := rules.len
+	if n == 0 {
+		return []int{}
+	}
+	mut order := []int{len: n, cap: n}
+	unsafe { order.flags.set(.noslices) }
+	for i := 0; i < n; i++ {
+		order[i] = i
+	}
+	if n == 1 {
+		return order
+	}
+	mut scratch := []int{len: n, cap: n}
+	unsafe { scratch.flags.set(.noslices) }
+	defer {
+		if scratch.cap > 0 {
+			unsafe { scratch.free() }
+		}
+	}
+	mut start := 0
+	for start < n {
+		rem := n - start
+		end := if rule_sort_run < rem { start + rule_sort_run } else { n }
+		for i := start + 1; i < end; i++ {
+			key := order[i]
+			mut j := i - 1
+			for j >= start && compare_rule_index(rules, order[j], key) > 0 {
+				order[j + 1] = order[j]
+				j--
+			}
+			order[j + 1] = key
+		}
+		start = end
+	}
+	mut src_is_order := true
+	mut width := rule_sort_run
+	for width < n {
+		mut left := 0
+		for left < n {
+			rem_l := n - left
+			mid := if width < rem_l { left + width } else { n }
+			rem_m := n - mid
+			right := if width < rem_m { mid + width } else { n }
+			if src_is_order {
+				merge_rule_run(rules, order, mut scratch, left, mid, right)
+			} else {
+				merge_rule_run(rules, scratch, mut order, left, mid, right)
+			}
+			left = right
+		}
+		src_is_order = !src_is_order
+		if width > (n - 1) >> 1 {
+			break
+		}
+		width <<= 1
+	}
+	if !src_is_order {
+		for i := 0; i < n; i++ {
+			order[i] = scratch[i]
+		}
+	}
+	// Deduplicate adjacent identical field_names, keeping strictly the smallest original index.
+	mut unique_len := 1
+	for i := 1; i < n; i++ {
+		if rules[order[i]].field_name != rules[order[unique_len - 1]].field_name {
+			order[unique_len] = order[i]
+			unique_len++
+		}
+	}
+	if unique_len == n {
+		return order
+	}
+	mut compact := []int{cap: unique_len}
+	unsafe { compact.flags.set(.noslices) }
+	for i := 0; i < unique_len; i++ {
+		compact << order[i]
+	}
+	unsafe { order.free() }
+	return compact
+}
+
+fn (p &PrivacyPolicy) find_field_rule(name string) (FieldRule, bool) {
+	mut lo := 0
+	mut hi := p.rule_order.len
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		if p.rules[p.rule_order[mid]].field_name < name {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < p.rule_order.len {
+		idx := p.rule_order[lo]
+		if p.rules[idx].field_name == name {
+			return p.rules[idx], true
 		}
 	}
 	return FieldRule{}, false
@@ -151,18 +299,23 @@ fn append_str_bytes(mut buf []u8, s string) {
 // new_privacy_policy constructs a validated immutable PrivacyPolicy.
 pub fn new_privacy_policy(cfg PrivacyPolicyConfig) !PrivacyPolicy {
 	cfg.validate()!
-	mut cloned_rules := []FieldRule{cap: cfg.rules.len}
-	unsafe { cloned_rules.flags.set(.noslices) }
-	for r in cfg.rules {
-		cloned_rules << FieldRule{
-			field_name:     clone_str(r.field_name)
-			classification: r.classification
-			transform:      r.transform
+	mut cloned_rules := []FieldRule{}
+	if cfg.rules.len > 0 {
+		cloned_rules = []FieldRule{cap: cfg.rules.len}
+		unsafe { cloned_rules.flags.set(.noslices) }
+		for r in cfg.rules {
+			cloned_rules << FieldRule{
+				field_name:     clone_str(r.field_name)
+				classification: r.classification
+				transform:      r.transform
+			}
 		}
 	}
+	rule_order := build_rule_order(cloned_rules)
 	return PrivacyPolicy{
 		ver:               clone_str(cfg.version)
 		rules:             cloned_rules
+		rule_order:        rule_order
 		default_transform: cfg.default_transform
 		max_fields:        cfg.max_fields
 		initialized:       true
@@ -179,7 +332,7 @@ pub fn (p &PrivacyPolicy) version() string {
 	return p.ver
 }
 
-// destroy releases owned rule strings idempotently under -gc none.
+// destroy releases owned rule strings and index idempotently under -gc none.
 pub fn (mut p PrivacyPolicy) destroy() {
 	if !p.initialized {
 		return
@@ -198,6 +351,10 @@ pub fn (mut p PrivacyPolicy) destroy() {
 		unsafe { p.rules.free() }
 	}
 	p.rules = []FieldRule{}
+	if p.rule_order.cap > 0 {
+		unsafe { p.rule_order.free() }
+	}
+	p.rule_order = []int{}
 }
 
 // RecordField is one key/value pair in a structured data record.
@@ -333,7 +490,7 @@ pub fn redact_record(fields []RecordField, pol &PrivacyPolicy, redactor observe.
 		if f.name == '' {
 			return errors.new_literal(err_invalid_input, .invalid_input, 'empty record field name')
 		}
-		rule, found := find_field_rule(pol.rules, f.name)
+		rule, found := pol.find_field_rule(f.name)
 		cls := if found { rule.classification } else { DataClassification.confidential }
 		xform := if found { rule.transform } else { pol.default_transform }
 		match xform {
@@ -417,7 +574,7 @@ pub fn classify_schema(s &schema.Schema, pol &PrivacyPolicy) ![]DataClassificati
 			}
 			return err
 		}
-		rule, found := find_field_rule(pol.rules, fv.name)
+		rule, found := pol.find_field_rule(fv.name)
 		out << if found { rule.classification } else { DataClassification.confidential }
 	}
 	return out

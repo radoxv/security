@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "security-inventory"
-intent = "Verify security.inventory: static cryptographic asset discovery over inspect.Project, explicit UnknownAsset preservation (is_exhaustive_scan == false), retention-horizon PQC MigrationPlan, and codec.json-validated CBOM JSON export."
+intent = "Verify security.inventory: static cryptographic asset discovery over inspect.Project, explicit UnknownAsset preservation (is_exhaustive_scan == false), retention-horizon PQC MigrationPlan, codec.json-validated CBOM JSON export, and deterministic multiset diff_inventories over full canonical keys."
 
 [use]
 profile = "security-api@1"
@@ -71,6 +71,60 @@ when.int_input = 0
 then.ok = false
 then.error_code = "120301"
 then.category = "invalid_input"
+
+[cases.diff-identical-and-empty-inventories-is-empty]
+at = ["unit"]
+writes = []
+when.operation = "inv_diff_identical_and_empty"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.diff-detects-additions-removals-and-provenance-changes]
+at = ["unit"]
+writes = []
+when.operation = "inv_diff_add_remove_provenance"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 3
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.diff-preserves-duplicate-multiset-multiplicity]
+at = ["unit"]
+writes = []
+when.operation = "inv_diff_duplicates_multiplicity"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.diff-represents-line-and-path-moves-as-remove-and-add]
+at = ["unit"]
+writes = []
+when.operation = "inv_diff_moves_as_remove_add"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = false
+then.bool_secondary = true
+then.text_output = "src/old.v->src/new.v"
+
+[cases.diff-uninitialized-inventory-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "inv_diff_uninitialized"
+then.ok = false
+then.error_code = "120302"
+then.category = "invalid_input"
+then.bool_output = false
 
 [approval]
 behavior_ref = "dr2b:e0f2cdebb262"
