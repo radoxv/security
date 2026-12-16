@@ -222,7 +222,7 @@ pub fn (mut r CapabilityRegistry) delegate(parent CapabilityToken, child_spec Ca
 	if (p.rights & right_delegate) == 0 {
 		return errors.new_literal(err_scope_denied, .conflict, 'parent capability lacks right_delegate')
 	}
-	if p.depth + 1 > r.cfg.max_delegation_depth || r.nodes.len >= r.cfg.max_capabilities {
+	if p.depth >= r.cfg.max_delegation_depth || r.nodes.len >= r.cfg.max_capabilities {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'capability delegation depth or capacity exceeded')
 	}
 	if (child_spec.rights & ~p.rights) != 0 || child_spec.tenant_id != p.tenant_id
@@ -501,7 +501,8 @@ pub fn (r EgressRule) validate() ! {
 	}
 	for i := 0; i < r.host.len; i++ {
 		b := r.host[i]
-		if b <= 0x20 || b >= 0x7f || b == `/` || b == `\\` || b == `*` {
+		if b <= 0x20 || b >= 0x7f || b == `/` || b == `\\` || b == `*` || b == `@` || b == `?`
+			|| b == `#` {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid egress host')
 		}
 	}

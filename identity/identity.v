@@ -113,6 +113,11 @@ pub fn (c ClaimsInput) validate() ! {
 	if c.has_nbf && c.nbf_unix > c.exp_unix {
 		return errors.new_literal(err_invalid_token, .invalid_input, 'nbf exceeds exp')
 	}
+	for r in c.roles {
+		if r == '' {
+			return errors.new_literal(err_invalid_token, .invalid_input, 'empty role in jwt claims')
+		}
+	}
 }
 
 // Claims holds verified, owned OIDC/JWT claims. Call destroy() idempotently under -gc none.
@@ -568,6 +573,42 @@ pub fn peek_header(token string, max_bytes int) !TokenHeader {
 	}
 }
 
+struct IdentityVolatileByte {
+mut:
+	volatile value u8
+}
+
+@[noinline]
+fn zeroize_bytes_volatile(mut dst []u8) {
+	if dst.len == 0 {
+		return
+	}
+	mut p := unsafe { &IdentityVolatileByte(dst.data) }
+	for i := 0; i < dst.len; i++ {
+		unsafe {
+			p[i].value = 0
+		}
+	}
+}
+
+fn capped_json_buf_len(base_len int, raw_bytes u64, max_bytes int) int {
+	limit_u64 := u64(max_bytes)
+	if raw_bytes >= limit_u64 {
+		return max_bytes
+	}
+	est := u64(base_len) + raw_bytes * u64(6)
+	return if est > limit_u64 { max_bytes } else { int(est) }
+}
+
+fn map_jwt_enc_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == json.err_buffer_too_small || code == json.err_limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'jwt exceeds max_bytes')
+	}
+	return errors.new_literal(err_invalid_token, .invalid_input, 'invalid jwt json field')
+}
+
 // sign_hs256_token encodes and signs a compact RFC 7519 HS256 JWT using an .active HMAC key.
 pub fn sign_hs256_token(claims ClaimsInput, hmac_key &primitives.Key, max_bytes int) !string {
 	claims.validate()!
@@ -579,21 +620,22 @@ pub fn sign_hs256_token(claims ClaimsInput, hmac_key &primitives.Key, max_bytes 
 		return errors.new_literal(err_invalid_config, .invalid_input, 'max_bytes must be positive')
 	}
 	limits := jwt_json_limits(max_bytes)
-	mut hdr_enc := json.new_encoder(256, limits, .minimal)!
+	hdr_cap := capped_json_buf_len(64, u64(claims.key_id.len), max_bytes)
+	mut hdr_enc := json.new_encoder(hdr_cap, limits, .minimal) or { return map_jwt_enc_err(err) }
 	defer {
 		hdr_enc.destroy()
 	}
-	hdr_enc.begin_object()!
-	hdr_enc.write_key('alg')!
-	hdr_enc.write_string('HS256')!
-	hdr_enc.write_key('typ')!
-	hdr_enc.write_string('JWT')!
+	hdr_enc.begin_object() or { return map_jwt_enc_err(err) }
+	hdr_enc.write_key('alg') or { return map_jwt_enc_err(err) }
+	hdr_enc.write_string('HS256') or { return map_jwt_enc_err(err) }
+	hdr_enc.write_key('typ') or { return map_jwt_enc_err(err) }
+	hdr_enc.write_string('JWT') or { return map_jwt_enc_err(err) }
 	if claims.key_id != '' {
-		hdr_enc.write_key('kid')!
-		hdr_enc.write_string(claims.key_id)!
+		hdr_enc.write_key('kid') or { return map_jwt_enc_err(err) }
+		hdr_enc.write_string(claims.key_id) or { return map_jwt_enc_err(err) }
 	}
-	hdr_enc.end_object()!
-	hdr_enc.finish()!
+	hdr_enc.end_object() or { return map_jwt_enc_err(err) }
+	hdr_enc.finish() or { return map_jwt_enc_err(err) }
 	hdr_b64 := b64url_encode(hdr_enc.bytes_view())
 	defer {
 		if hdr_b64 != '' {
@@ -601,51 +643,56 @@ pub fn sign_hs256_token(claims ClaimsInput, hmac_key &primitives.Key, max_bytes 
 		}
 	}
 
-	pay_cap := if max_bytes < 512 { max_bytes } else { 512 }
-	mut pay_enc := json.new_encoder(pay_cap, limits, .minimal) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'jwt payload exceeds max_bytes')
+	limit_u64 := u64(max_bytes)
+	mut raw_pay := u64(claims.sub.len) + u64(claims.iss.len) + u64(claims.aud.len) +
+		u64(claims.tenant.len) + u64(claims.jti.len) + u64(claims.nonce.len)
+	for r in claims.roles {
+		if raw_pay < limit_u64 {
+			raw_pay += u64(r.len) + u64(3)
+		}
 	}
+	pay_cap := capped_json_buf_len(256, raw_pay, max_bytes)
+	mut pay_enc := json.new_encoder(pay_cap, limits, .minimal) or { return map_jwt_enc_err(err) }
 	defer {
 		pay_enc.destroy()
 	}
-	pay_enc.begin_object()!
-	pay_enc.write_key('sub')!
-	pay_enc.write_string(claims.sub)!
-	pay_enc.write_key('iss')!
-	pay_enc.write_string(claims.iss)!
-	pay_enc.write_key('aud')!
-	pay_enc.write_string(claims.aud)!
-	pay_enc.write_key('tenant')!
-	pay_enc.write_string(claims.tenant)!
-	pay_enc.write_key('exp')!
-	pay_enc.write_i64(claims.exp_unix)!
+	pay_enc.begin_object() or { return map_jwt_enc_err(err) }
+	pay_enc.write_key('sub') or { return map_jwt_enc_err(err) }
+	pay_enc.write_string(claims.sub) or { return map_jwt_enc_err(err) }
+	pay_enc.write_key('iss') or { return map_jwt_enc_err(err) }
+	pay_enc.write_string(claims.iss) or { return map_jwt_enc_err(err) }
+	pay_enc.write_key('aud') or { return map_jwt_enc_err(err) }
+	pay_enc.write_string(claims.aud) or { return map_jwt_enc_err(err) }
+	pay_enc.write_key('tenant') or { return map_jwt_enc_err(err) }
+	pay_enc.write_string(claims.tenant) or { return map_jwt_enc_err(err) }
+	pay_enc.write_key('exp') or { return map_jwt_enc_err(err) }
+	pay_enc.write_i64(claims.exp_unix) or { return map_jwt_enc_err(err) }
 	if claims.jti != '' {
-		pay_enc.write_key('jti')!
-		pay_enc.write_string(claims.jti)!
+		pay_enc.write_key('jti') or { return map_jwt_enc_err(err) }
+		pay_enc.write_string(claims.jti) or { return map_jwt_enc_err(err) }
 	}
 	if claims.nonce != '' {
-		pay_enc.write_key('nonce')!
-		pay_enc.write_string(claims.nonce)!
+		pay_enc.write_key('nonce') or { return map_jwt_enc_err(err) }
+		pay_enc.write_string(claims.nonce) or { return map_jwt_enc_err(err) }
 	}
 	if claims.has_nbf {
-		pay_enc.write_key('nbf')!
-		pay_enc.write_i64(claims.nbf_unix)!
+		pay_enc.write_key('nbf') or { return map_jwt_enc_err(err) }
+		pay_enc.write_i64(claims.nbf_unix) or { return map_jwt_enc_err(err) }
 	}
 	if claims.has_iat {
-		pay_enc.write_key('iat')!
-		pay_enc.write_i64(claims.iat_unix)!
+		pay_enc.write_key('iat') or { return map_jwt_enc_err(err) }
+		pay_enc.write_i64(claims.iat_unix) or { return map_jwt_enc_err(err) }
 	}
 	if claims.roles.len > 0 {
-		pay_enc.write_key('roles')!
-		pay_enc.begin_array()!
+		pay_enc.write_key('roles') or { return map_jwt_enc_err(err) }
+		pay_enc.begin_array() or { return map_jwt_enc_err(err) }
 		for r in claims.roles {
-			pay_enc.write_string(r)!
+			pay_enc.write_string(r) or { return map_jwt_enc_err(err) }
 		}
-		pay_enc.end_array()!
+		pay_enc.end_array() or { return map_jwt_enc_err(err) }
 	}
-	pay_enc.end_object()!
-	pay_enc.finish()!
+	pay_enc.end_object() or { return map_jwt_enc_err(err) }
+	pay_enc.finish() or { return map_jwt_enc_err(err) }
 	pay_b64 := b64url_encode(pay_enc.bytes_view())
 	defer {
 		if pay_b64 != '' {
@@ -671,6 +718,7 @@ pub fn sign_hs256_token(claims ClaimsInput, hmac_key &primitives.Key, max_bytes 
 
 	mut mac := []u8{len: primitives.sha256_bytes, cap: primitives.sha256_bytes}
 	defer {
+		zeroize_bytes_volatile(mut mac)
 		unsafe { mac.free() }
 	}
 	primitives.hmac_sha256_with_key_into(hmac_key, signing_input, true, mut mac)!
@@ -757,6 +805,9 @@ fn (v &TokenVerifier) parse_and_verify_claims(payload_b64 []u8, key_id string, e
 		nbf_unix = nbf_view.as_i64() or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_invalid_token, .invalid_input, 'invalid jwt nbf claim')
+		}
+		if nbf_unix > exp_unix {
+			return errors.new_literal(err_invalid_token, .invalid_input, 'jwt nbf exceeds exp')
 		}
 	}
 	mut has_iat := false
@@ -863,6 +914,9 @@ fn (v &TokenVerifier) parse_and_verify_claims(payload_b64 []u8, key_id string, e
 				errors.destroy_error(err)
 				return errors.new_literal(err_invalid_token, .invalid_input, 'invalid jwt role string')
 			}
+			if rs == '' {
+				return errors.new_literal(err_invalid_token, .invalid_input, 'empty jwt role element')
+			}
 			roles << rs
 		}
 	}
@@ -889,10 +943,10 @@ fn (v &TokenVerifier) parse_and_verify_claims(payload_b64 []u8, key_id string, e
 
 	now_ts := v.clk.now_wall()!
 	now := now_ts.unix_seconds()
-	if now >= exp_unix && (now - exp_unix) >= v.max_clock_skew_sec {
+	if exp_unix <= max_i64 - v.max_clock_skew_sec && now >= exp_unix + v.max_clock_skew_sec {
 		return errors.new_literal(err_token_expired, .timeout, 'jwt token expired')
 	}
-	if has_nbf && nbf_unix > now && (nbf_unix - now) > v.max_clock_skew_sec {
+	if has_nbf && now <= max_i64 - v.max_clock_skew_sec && nbf_unix > now + v.max_clock_skew_sec {
 		return errors.new_literal(err_token_not_yet_valid, .invalid_input, 'jwt token not yet valid')
 	}
 
@@ -952,6 +1006,7 @@ pub fn (v &TokenVerifier) verify_hs256(token string, expected_issuer string, hma
 	}
 	mut expected_mac := []u8{len: primitives.sha256_bytes, cap: primitives.sha256_bytes}
 	defer {
+		zeroize_bytes_volatile(mut expected_mac)
 		unsafe { expected_mac.free() }
 	}
 	primitives.hmac_sha256_with_key_into(hmac_key, signing_input, false, mut expected_mac) or {
@@ -1136,8 +1191,36 @@ pub fn (mut s SessionStore) create(claims &Claims, ttl_sec i64) !string {
 		s.mtx.unlock()
 	}
 	now := s.cfg.clock.now_wall()!.unix_seconds()
+	if now > 0 && eff_ttl > (i64(0x7fffffffffffffff) - now) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'session expiry overflow')
+	}
+	expires_at := now + eff_ttl
+	mut need_reclaim := false
 	if s.sessions.len >= s.cfg.max_sessions {
-		// Reclaim expired non-revoked sessions; revoked records are permanent and never evicted.
+		mut reclaimable := 0
+		for read_idx := 0; read_idx < s.sessions.len; read_idx++ {
+			if !s.sessions[read_idx].revoked && now >= s.sessions[read_idx].expires_at_unix {
+				reclaimable++
+			}
+		}
+		if reclaimable == 0 {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'session store capacity exceeded')
+		}
+		need_reclaim = true
+	}
+	mut raw := []u8{len: 16, cap: 16}
+	defer {
+		zeroize_bytes_volatile(mut raw)
+		unsafe { raw.free() }
+	}
+	s.cfg.entropy.fill_into(mut raw)!
+	sid := format_hex_16(raw)
+	if s.find_session_idx(sid) >= 0 {
+		unsafe { sid.free() }
+		return errors.new_literal(primitives.err_entropy_unavailable, .unavailable, 'session id collision from entropy source')
+	}
+	// Commit phase (infallible): reclaim expired non-revoked sessions only after all fallible checks pass.
+	if need_reclaim {
 		mut write_idx := 0
 		for read_idx := 0; read_idx < s.sessions.len; read_idx++ {
 			if !s.sessions[read_idx].revoked && now >= s.sessions[read_idx].expires_at_unix {
@@ -1167,19 +1250,6 @@ pub fn (mut s SessionStore) create(claims &Claims, ttl_sec i64) !string {
 			s.sessions.len = write_idx
 		}
 	}
-	if s.sessions.len >= s.cfg.max_sessions {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'session store capacity exceeded')
-	}
-	if now > 0 && eff_ttl > (i64(0x7fffffffffffffff) - now) {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'session expiry overflow')
-	}
-	expires_at := now + eff_ttl
-	mut raw := []u8{len: 16, cap: 16}
-	defer {
-		unsafe { raw.free() }
-	}
-	s.cfg.entropy.fill_into(mut raw)!
-	sid := format_hex_16(raw)
 	mut roles_copy := []string{cap: claims.roles.len}
 	unsafe { roles_copy.flags.set(.noslices) }
 	for r in claims.roles {

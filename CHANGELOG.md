@@ -4,6 +4,30 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+- **`security.primitives`:** harden stack secret zeroization in HMAC-SHA-256,
+  HKDF-SHA-256, and SHA-256/384/512 contexts with `volatile` element wrappers
+  (verified `volatile` C qualifiers and 0 leaks under `-gc none` ASan/LSan/UBSan),
+  reject crash-persisted `NonceGuard` ranges whose `next_counter` would clamp at
+  `max_u64`, guard `plaintext.len + tag_bytes` overflow in AEAD sealing, and
+  avoid `u8` counter wraparound at `hkdf_sha256_max_bytes` (`8160`).
+- **`security.identity` & `security.attestation`:** fix signed `i64` clock-skew
+  subtraction overflows in JWT `nbf`/`exp` and RATS freshness/future-skew checks
+  (preventing wraparound bypasses under negative wall clocks), reject JWTs with
+  `nbf > exp` or empty role elements, size `sign_hs256_token` JSON encoder
+  buffers up to `max_bytes` (fixing >512-byte payload failures and mapping JSON
+  encoder errors to `err_limit_exceeded` / `err_invalid_token`), make
+  `SessionStore.create` strictly error-atomic before expired-session reclamation,
+  zeroize session entropy and MAC scratch buffers via volatile stores, and fail
+  closed (`primitives.err_entropy_unavailable`) on session ID collisions.
+- **`security.updates` & `security.capabilities`:** use overflow-free `u64`
+  ticket-length comparison and validate semantic invariants (`SemVer`, `epoch`,
+  `highest_seen_epoch`, `has_prev`, `ticket_id`, journal-monotonic commit epoch)
+  during updater journal decode/recovery, reject URL-smuggling host characters
+  (`@`, `?`, `#`) in `EgressRule.validate`, use overflow-free delegation depth
+  checks, replace timed polling in concurrent updater TSan tests with
+  deterministic `sync.WaitGroup` synchronization, and harden concurrent tests
+  with error-safe fixture teardown and join-before-assert.
+
 ## 0.2.1
 
 - **`security.policy`:** accelerate `new_policy_set` and `authorize` with an

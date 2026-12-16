@@ -239,28 +239,28 @@ pub fn hmac_sha256_into(key []u8, data []u8, mut dst []u8) !int {
 	if dst.len < hmac_sha256_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 32 bytes')
 	}
-	mut key_block := [64]u8{}
-	mut ipad := [64]u8{}
-	mut opad := [64]u8{}
-	mut inner_hash := [32]u8{}
-	mut outer_hash := [32]u8{}
+	mut key_block := [64]VolatileU8{}
+	mut ipad := [64]VolatileU8{}
+	mut opad := [64]VolatileU8{}
+	mut inner_hash := [32]VolatileU8{}
+	mut outer_hash := [32]VolatileU8{}
 	if key.len > 64 {
 		mut kctx := sha256_ctx_new()
 		kctx.update(key)
 		kctx.finish_arr(mut inner_hash)
 		kctx.zeroize()
 		for i := 0; i < 32; i++ {
-			key_block[i] = inner_hash[i]
-			inner_hash[i] = 0
+			key_block[i].v = inner_hash[i].v
+			inner_hash[i].v = 0
 		}
 	} else {
 		for i := 0; i < key.len; i++ {
-			key_block[i] = key[i]
+			key_block[i].v = key[i]
 		}
 	}
 	for i := 0; i < 64; i++ {
-		ipad[i] = key_block[i] ^ 0x36
-		opad[i] = key_block[i] ^ 0x5c
+		ipad[i].v = key_block[i].v ^ 0x36
+		opad[i].v = key_block[i].v ^ 0x5c
 	}
 	mut ictx := sha256_ctx_new()
 	ictx.update_arr64(ipad)
@@ -275,14 +275,14 @@ pub fn hmac_sha256_into(key []u8, data []u8, mut dst []u8) !int {
 	octx.zeroize()
 
 	for i := 0; i < 32; i++ {
-		dst[i] = outer_hash[i]
-		outer_hash[i] = 0
-		inner_hash[i] = 0
+		dst[i] = outer_hash[i].v
+		outer_hash[i].v = 0
+		inner_hash[i].v = 0
 	}
 	for i := 0; i < 64; i++ {
-		key_block[i] = 0
-		ipad[i] = 0
-		opad[i] = 0
+		key_block[i].v = 0
+		ipad[i].v = 0
+		opad[i].v = 0
 	}
 	return hmac_sha256_bytes
 }
@@ -325,27 +325,27 @@ pub fn hkdf_sha256_expand_into(prk []u8, info []u8, mut dst []u8) !int {
 	if dst.len == 0 || dst.len > hkdf_sha256_max_bytes {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid hkdf output length')
 	}
-	mut t_prev := [32]u8{}
-	mut t_curr := [32]u8{}
+	mut t_prev := [32]VolatileU8{}
+	mut t_curr := [32]VolatileU8{}
 	mut out_pos := 0
-	mut counter := u8(1)
+	mut block_idx := 1
 	for out_pos < dst.len {
-		hmac_sha256_expand_block(prk, t_prev, counter > 1, info, counter, mut t_curr)
+		hmac_sha256_expand_block(prk, t_prev, block_idx > 1, info, u8(block_idx), mut t_curr)
 		remaining := dst.len - out_pos
 		take := if remaining < 32 { remaining } else { 32 }
 		for i := 0; i < take; i++ {
-			dst[out_pos + i] = t_curr[i]
+			dst[out_pos + i] = t_curr[i].v
 		}
 		for i := 0; i < 32; i++ {
-			t_prev[i] = t_curr[i]
-			t_curr[i] = 0
+			t_prev[i].v = t_curr[i].v
+			t_curr[i].v = 0
 		}
 		out_pos += take
-		counter++
+		block_idx++
 	}
 	for i := 0; i < 32; i++ {
-		t_prev[i] = 0
-		t_curr[i] = 0
+		t_prev[i].v = 0
+		t_curr[i].v = 0
 	}
 	return dst.len
 }
@@ -911,6 +911,11 @@ pub fn (c NonceGuardConfig) validate() ! {
 		if c.policy.require_crash_persistence && c.persist_fn == unsafe { nil } {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'crash persistence required without persist_fn callback')
 		}
+		// Persisted next_counter must stay strictly greater than every issued counter to prevent nonce reuse after crash recovery.
+		if (c.policy.require_crash_persistence || c.persist_fn != unsafe { nil })
+			&& c.policy.max_messages > max_u64 - c.start_counter {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'crash-persisted monotonic nonce next_counter overflows u64')
+		}
 	}
 	if c.policy.mode == .random_96_bounded && !c.entropy.is_valid() {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'random nonce mode requires valid entropy source')
@@ -979,6 +984,9 @@ pub fn (mut g NonceGuard) next_nonce_into(mut dst []u8) !int {
 	}
 	if g.policy.mode == .monotonic_counter_96 {
 		cur := g.counter
+		if g.persist_fn != unsafe { nil } && cur == max_u64 {
+			return errors.new_literal(err_nonce_exhausted, .limit_exceeded, 'persisted nonce counter cannot advance past max_u64')
+		}
 		next_c := if cur < max_u64 { cur + 1 } else { max_u64 }
 		if g.persist_fn != unsafe { nil } {
 			g.persist_fn(g.bound_key_id, next_c, g.persist_data) or {
@@ -1276,6 +1284,10 @@ pub fn (p AeadProvider) seal_into(key &Key, nonce []u8, plaintext []u8, aad []u8
 	if nonce.len != p.ref.nonce_bytes {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid aead nonce length')
 	}
+	// Defensive overflow guard for plaintext.len + tag_bytes (unreachable to allocate on 64-bit).
+	if plaintext.len > max_int - p.ref.tag_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'aead plaintext length overflows buffer bound')
+	}
 	expected_len := plaintext.len + p.ref.tag_bytes
 	if dst.len < expected_len {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than ciphertext + tag')
@@ -1316,6 +1328,9 @@ pub fn (p AeadProvider) seal_with_guard_into(key &Key, mut guard NonceGuard, pla
 	}
 	if dst_nonce.len < p.ref.nonce_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'nonce destination buffer too small')
+	}
+	if plaintext.len > max_int - p.ref.tag_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'aead plaintext length overflows buffer bound')
 	}
 	if dst.len < plaintext.len + p.ref.tag_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than ciphertext + tag')
@@ -1483,6 +1498,23 @@ pub fn (p SignatureProvider) verify(public_key []u8, message []u8, signature []u
 	}
 }
 
+// Volatile element wrappers keep stack secret wipes DSE-resistant under -prod/-O2/-O3
+// with zero heap allocations (avoiding V 0.5.3 address-taken memdup promotion).
+struct VolatileU8 {
+mut:
+	volatile v u8
+}
+
+struct VolatileU32 {
+mut:
+	volatile v u32
+}
+
+struct VolatileU64 {
+mut:
+	volatile v u64
+}
+
 // Internal zero-alloc FIPS 180-4 SHA-256, SHA-384, and SHA-512 engines.
 
 const k256 = [
@@ -1637,23 +1669,23 @@ const k512 = [
 
 struct Sha256Ctx {
 mut:
-	state   [8]u32
+	state   [8]VolatileU32
 	total   u64
-	buf     [64]u8
+	buf     [64]VolatileU8
 	buf_len int
 }
 
 fn sha256_ctx_new() Sha256Ctx {
 	return Sha256Ctx{
 		state: [
-			u32(0x6a09e667),
-			0xbb67ae85,
-			0x3c6ef372,
-			0xa54ff53a,
-			0x510e527f,
-			0x9b05688c,
-			0x1f83d9ab,
-			0x5be0cd19,
+			VolatileU32{u32(0x6a09e667)},
+			VolatileU32{u32(0xbb67ae85)},
+			VolatileU32{u32(0x3c6ef372)},
+			VolatileU32{u32(0xa54ff53a)},
+			VolatileU32{u32(0x510e527f)},
+			VolatileU32{u32(0x9b05688c)},
+			VolatileU32{u32(0x1f83d9ab)},
+			VolatileU32{u32(0x5be0cd19)},
 		]!
 	}
 }
@@ -1664,28 +1696,31 @@ fn rotr32(x u32, n u32) u32 {
 }
 
 fn (mut c Sha256Ctx) compress() {
-	mut w := [64]u32{}
+	mut w := [64]VolatileU32{}
 	for i := 0; i < 16; i++ {
 		j := i * 4
-		w[i] = (u32(c.buf[j]) << 24) | (u32(c.buf[j + 1]) << 16) | (u32(c.buf[j + 2]) << 8) | u32(c.buf[j + 3])
+		w[i].v = (u32(c.buf[j].v) << 24) | (u32(c.buf[j + 1].v) << 16) | (u32(c.buf[j + 2].v) << 8) | u32(c.buf[j +
+			3].v)
 	}
 	for i := 16; i < 64; i++ {
-		s0 := rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
-		s1 := rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
-		w[i] = w[i - 16] + s0 + w[i - 7] + s1
+		w15 := w[i - 15].v
+		w2 := w[i - 2].v
+		s0 := rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+		s1 := rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+		w[i].v = w[i - 16].v + s0 + w[i - 7].v + s1
 	}
-	mut a := c.state[0]
-	mut b := c.state[1]
-	mut cc := c.state[2]
-	mut d := c.state[3]
-	mut e := c.state[4]
-	mut f := c.state[5]
-	mut g := c.state[6]
-	mut h := c.state[7]
+	mut a := c.state[0].v
+	mut b := c.state[1].v
+	mut cc := c.state[2].v
+	mut d := c.state[3].v
+	mut e := c.state[4].v
+	mut f := c.state[5].v
+	mut g := c.state[6].v
+	mut h := c.state[7].v
 	for i := 0; i < 64; i++ {
 		s1 := rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
 		ch := (e & f) ^ ((~e) & g)
-		temp1 := h + s1 + ch + k256[i] + w[i]
+		temp1 := h + s1 + ch + k256[i] + w[i].v
 		s0 := rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
 		maj := (a & b) ^ (a & cc) ^ (b & cc)
 		temp2 := s0 + maj
@@ -1698,21 +1733,21 @@ fn (mut c Sha256Ctx) compress() {
 		b = a
 		a = temp1 + temp2
 	}
-	c.state[0] += a
-	c.state[1] += b
-	c.state[2] += cc
-	c.state[3] += d
-	c.state[4] += e
-	c.state[5] += f
-	c.state[6] += g
-	c.state[7] += h
+	c.state[0].v += a
+	c.state[1].v += b
+	c.state[2].v += cc
+	c.state[3].v += d
+	c.state[4].v += e
+	c.state[5].v += f
+	c.state[6].v += g
+	c.state[7].v += h
 	for i := 0; i < 64; i++ {
-		w[i] = 0
+		w[i].v = 0
 	}
 }
 
 fn (mut c Sha256Ctx) update_byte(b u8) {
-	c.buf[c.buf_len] = b
+	c.buf[c.buf_len].v = b
 	c.buf_len++
 	c.total++
 	if c.buf_len == 64 {
@@ -1727,85 +1762,85 @@ fn (mut c Sha256Ctx) update(data []u8) {
 	}
 }
 
-fn (mut c Sha256Ctx) update_arr32(data [32]u8) {
+fn (mut c Sha256Ctx) update_arr32(data [32]VolatileU8) {
 	for i := 0; i < 32; i++ {
-		c.update_byte(data[i])
+		c.update_byte(data[i].v)
 	}
 }
 
-fn (mut c Sha256Ctx) update_arr64(data [64]u8) {
+fn (mut c Sha256Ctx) update_arr64(data [64]VolatileU8) {
 	for i := 0; i < 64; i++ {
-		c.update_byte(data[i])
+		c.update_byte(data[i].v)
 	}
 }
 
-fn (mut c Sha256Ctx) finish_arr(mut out [32]u8) {
+fn (mut c Sha256Ctx) finish_arr(mut out [32]VolatileU8) {
 	bit_len := c.total << 3
-	c.buf[c.buf_len] = 0x80
+	c.buf[c.buf_len].v = 0x80
 	c.buf_len++
 	if c.buf_len > 56 {
 		for c.buf_len < 64 {
-			c.buf[c.buf_len] = 0
+			c.buf[c.buf_len].v = 0
 			c.buf_len++
 		}
 		c.compress()
 		c.buf_len = 0
 	}
 	for c.buf_len < 56 {
-		c.buf[c.buf_len] = 0
+		c.buf[c.buf_len].v = 0
 		c.buf_len++
 	}
-	c.buf[56] = u8(bit_len >> 56)
-	c.buf[57] = u8(bit_len >> 48)
-	c.buf[58] = u8(bit_len >> 40)
-	c.buf[59] = u8(bit_len >> 32)
-	c.buf[60] = u8(bit_len >> 24)
-	c.buf[61] = u8(bit_len >> 16)
-	c.buf[62] = u8(bit_len >> 8)
-	c.buf[63] = u8(bit_len)
+	c.buf[56].v = u8(bit_len >> 56)
+	c.buf[57].v = u8(bit_len >> 48)
+	c.buf[58].v = u8(bit_len >> 40)
+	c.buf[59].v = u8(bit_len >> 32)
+	c.buf[60].v = u8(bit_len >> 24)
+	c.buf[61].v = u8(bit_len >> 16)
+	c.buf[62].v = u8(bit_len >> 8)
+	c.buf[63].v = u8(bit_len)
 	c.compress()
 	for i := 0; i < 8; i++ {
-		w := c.state[i]
-		out[i * 4] = u8(w >> 24)
-		out[i * 4 + 1] = u8(w >> 16)
-		out[i * 4 + 2] = u8(w >> 8)
-		out[i * 4 + 3] = u8(w)
+		w := c.state[i].v
+		out[i * 4].v = u8(w >> 24)
+		out[i * 4 + 1].v = u8(w >> 16)
+		out[i * 4 + 2].v = u8(w >> 8)
+		out[i * 4 + 3].v = u8(w)
 	}
 }
 
 fn (mut c Sha256Ctx) zeroize() {
 	for i := 0; i < 8; i++ {
-		c.state[i] = 0
+		c.state[i].v = 0
 	}
 	for i := 0; i < 64; i++ {
-		c.buf[i] = 0
+		c.buf[i].v = 0
 	}
 	c.total = 0
 	c.buf_len = 0
 }
 
-fn hmac_sha256_expand_block(key []u8, t_prev [32]u8, has_prev bool, info []u8, counter u8, mut out [32]u8) {
-	mut key_block := [64]u8{}
-	mut ipad := [64]u8{}
-	mut opad := [64]u8{}
-	mut inner_hash := [32]u8{}
+fn hmac_sha256_expand_block(key []u8, t_prev [32]VolatileU8, has_prev bool, info []u8, counter u8, mut out [32]VolatileU8) {
+	mut key_block := [64]VolatileU8{}
+	mut ipad := [64]VolatileU8{}
+	mut opad := [64]VolatileU8{}
+	mut inner_hash := [32]VolatileU8{}
 	if key.len > 64 {
 		mut kctx := sha256_ctx_new()
 		kctx.update(key)
 		kctx.finish_arr(mut inner_hash)
 		kctx.zeroize()
 		for i := 0; i < 32; i++ {
-			key_block[i] = inner_hash[i]
-			inner_hash[i] = 0
+			key_block[i].v = inner_hash[i].v
+			inner_hash[i].v = 0
 		}
 	} else {
 		for i := 0; i < key.len; i++ {
-			key_block[i] = key[i]
+			key_block[i].v = key[i]
 		}
 	}
 	for i := 0; i < 64; i++ {
-		ipad[i] = key_block[i] ^ 0x36
-		opad[i] = key_block[i] ^ 0x5c
+		ipad[i].v = key_block[i].v ^ 0x36
+		opad[i].v = key_block[i].v ^ 0x5c
 	}
 	mut ictx := sha256_ctx_new()
 	ictx.update_arr64(ipad)
@@ -1824,35 +1859,35 @@ fn hmac_sha256_expand_block(key []u8, t_prev [32]u8, has_prev bool, info []u8, c
 	octx.zeroize()
 
 	for i := 0; i < 32; i++ {
-		inner_hash[i] = 0
+		inner_hash[i].v = 0
 	}
 	for i := 0; i < 64; i++ {
-		key_block[i] = 0
-		ipad[i] = 0
-		opad[i] = 0
+		key_block[i].v = 0
+		ipad[i].v = 0
+		opad[i].v = 0
 	}
 }
 
 struct Sha512Ctx {
 mut:
-	state    [8]u64
+	state    [8]VolatileU64
 	total_lo u64
 	total_hi u64
-	buf      [128]u8
+	buf      [128]VolatileU8
 	buf_len  int
 }
 
 fn sha384_ctx_new() Sha512Ctx {
 	return Sha512Ctx{
 		state: [
-			u64(0xcbbb9d5dc1059ed8),
-			0x629a292a367cd507,
-			0x9159015a3070dd17,
-			0x152fecd8f70e5939,
-			0x67332667ffc00b31,
-			0x8eb44a8768581511,
-			0xdb0c2e0d64f98fa7,
-			0x47b5481dbefa4fa4,
+			VolatileU64{u64(0xcbbb9d5dc1059ed8)},
+			VolatileU64{u64(0x629a292a367cd507)},
+			VolatileU64{u64(0x9159015a3070dd17)},
+			VolatileU64{u64(0x152fecd8f70e5939)},
+			VolatileU64{u64(0x67332667ffc00b31)},
+			VolatileU64{u64(0x8eb44a8768581511)},
+			VolatileU64{u64(0xdb0c2e0d64f98fa7)},
+			VolatileU64{u64(0x47b5481dbefa4fa4)},
 		]!
 	}
 }
@@ -1860,14 +1895,14 @@ fn sha384_ctx_new() Sha512Ctx {
 fn sha512_ctx_new() Sha512Ctx {
 	return Sha512Ctx{
 		state: [
-			u64(0x6a09e667f3bcc908),
-			0xbb67ae8584caa73b,
-			0x3c6ef372fe94f82b,
-			0xa54ff53a5f1d36f1,
-			0x510e527fade682d1,
-			0x9b05688c2b3e6c1f,
-			0x1f83d9abfb41bd6b,
-			0x5be0cd19137e2179,
+			VolatileU64{u64(0x6a09e667f3bcc908)},
+			VolatileU64{u64(0xbb67ae8584caa73b)},
+			VolatileU64{u64(0x3c6ef372fe94f82b)},
+			VolatileU64{u64(0xa54ff53a5f1d36f1)},
+			VolatileU64{u64(0x510e527fade682d1)},
+			VolatileU64{u64(0x9b05688c2b3e6c1f)},
+			VolatileU64{u64(0x1f83d9abfb41bd6b)},
+			VolatileU64{u64(0x5be0cd19137e2179)},
 		]!
 	}
 }
@@ -1878,29 +1913,32 @@ fn rotr64(x u64, n u64) u64 {
 }
 
 fn (mut c Sha512Ctx) compress() {
-	mut w := [80]u64{}
+	mut w := [80]VolatileU64{}
 	for i := 0; i < 16; i++ {
 		j := i * 8
-		w[i] = (u64(c.buf[j]) << 56) | (u64(c.buf[j + 1]) << 48) | (u64(c.buf[j + 2]) << 40) | (u64(c.buf[j + 3]) << 32) | (u64(c.buf[j + 4]) << 24) | (u64(c.buf[j + 5]) << 16) | (u64(c.buf[j +
-			6]) << 8) | u64(c.buf[j + 7])
+		w[i].v = (u64(c.buf[j].v) << 56) | (u64(c.buf[j + 1].v) << 48) | (u64(c.buf[j + 2].v) << 40) | (u64(c.buf[j +
+			3].v) << 32) | (u64(c.buf[j + 4].v) << 24) | (u64(c.buf[j + 5].v) << 16) | (u64(c.buf[j +
+			6].v) << 8) | u64(c.buf[j + 7].v)
 	}
 	for i := 16; i < 80; i++ {
-		s0 := rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7)
-		s1 := rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6)
-		w[i] = w[i - 16] + s0 + w[i - 7] + s1
+		w15 := w[i - 15].v
+		w2 := w[i - 2].v
+		s0 := rotr64(w15, 1) ^ rotr64(w15, 8) ^ (w15 >> 7)
+		s1 := rotr64(w2, 19) ^ rotr64(w2, 61) ^ (w2 >> 6)
+		w[i].v = w[i - 16].v + s0 + w[i - 7].v + s1
 	}
-	mut a := c.state[0]
-	mut b := c.state[1]
-	mut cc := c.state[2]
-	mut d := c.state[3]
-	mut e := c.state[4]
-	mut f := c.state[5]
-	mut g := c.state[6]
-	mut h := c.state[7]
+	mut a := c.state[0].v
+	mut b := c.state[1].v
+	mut cc := c.state[2].v
+	mut d := c.state[3].v
+	mut e := c.state[4].v
+	mut f := c.state[5].v
+	mut g := c.state[6].v
+	mut h := c.state[7].v
 	for i := 0; i < 80; i++ {
 		s1 := rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)
 		ch := (e & f) ^ ((~e) & g)
-		temp1 := h + s1 + ch + k512[i] + w[i]
+		temp1 := h + s1 + ch + k512[i] + w[i].v
 		s0 := rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
 		maj := (a & b) ^ (a & cc) ^ (b & cc)
 		temp2 := s0 + maj
@@ -1913,22 +1951,22 @@ fn (mut c Sha512Ctx) compress() {
 		b = a
 		a = temp1 + temp2
 	}
-	c.state[0] += a
-	c.state[1] += b
-	c.state[2] += cc
-	c.state[3] += d
-	c.state[4] += e
-	c.state[5] += f
-	c.state[6] += g
-	c.state[7] += h
+	c.state[0].v += a
+	c.state[1].v += b
+	c.state[2].v += cc
+	c.state[3].v += d
+	c.state[4].v += e
+	c.state[5].v += f
+	c.state[6].v += g
+	c.state[7].v += h
 	for i := 0; i < 80; i++ {
-		w[i] = 0
+		w[i].v = 0
 	}
 }
 
 fn (mut c Sha512Ctx) update(data []u8) {
 	for i := 0; i < data.len; i++ {
-		c.buf[c.buf_len] = data[i]
+		c.buf[c.buf_len].v = data[i]
 		c.buf_len++
 		c.total_lo++
 		if c.total_lo == 0 {
@@ -1944,39 +1982,39 @@ fn (mut c Sha512Ctx) update(data []u8) {
 fn (mut c Sha512Ctx) finish_into(mut dst []u8, num_words int) {
 	bit_lo := c.total_lo << 3
 	bit_hi := (c.total_hi << 3) | (c.total_lo >> 61)
-	c.buf[c.buf_len] = 0x80
+	c.buf[c.buf_len].v = 0x80
 	c.buf_len++
 	if c.buf_len > 112 {
 		for c.buf_len < 128 {
-			c.buf[c.buf_len] = 0
+			c.buf[c.buf_len].v = 0
 			c.buf_len++
 		}
 		c.compress()
 		c.buf_len = 0
 	}
 	for c.buf_len < 112 {
-		c.buf[c.buf_len] = 0
+		c.buf[c.buf_len].v = 0
 		c.buf_len++
 	}
-	c.buf[112] = u8(bit_hi >> 56)
-	c.buf[113] = u8(bit_hi >> 48)
-	c.buf[114] = u8(bit_hi >> 40)
-	c.buf[115] = u8(bit_hi >> 32)
-	c.buf[116] = u8(bit_hi >> 24)
-	c.buf[117] = u8(bit_hi >> 16)
-	c.buf[118] = u8(bit_hi >> 8)
-	c.buf[119] = u8(bit_hi)
-	c.buf[120] = u8(bit_lo >> 56)
-	c.buf[121] = u8(bit_lo >> 48)
-	c.buf[122] = u8(bit_lo >> 40)
-	c.buf[123] = u8(bit_lo >> 32)
-	c.buf[124] = u8(bit_lo >> 24)
-	c.buf[125] = u8(bit_lo >> 16)
-	c.buf[126] = u8(bit_lo >> 8)
-	c.buf[127] = u8(bit_lo)
+	c.buf[112].v = u8(bit_hi >> 56)
+	c.buf[113].v = u8(bit_hi >> 48)
+	c.buf[114].v = u8(bit_hi >> 40)
+	c.buf[115].v = u8(bit_hi >> 32)
+	c.buf[116].v = u8(bit_hi >> 24)
+	c.buf[117].v = u8(bit_hi >> 16)
+	c.buf[118].v = u8(bit_hi >> 8)
+	c.buf[119].v = u8(bit_hi)
+	c.buf[120].v = u8(bit_lo >> 56)
+	c.buf[121].v = u8(bit_lo >> 48)
+	c.buf[122].v = u8(bit_lo >> 40)
+	c.buf[123].v = u8(bit_lo >> 32)
+	c.buf[124].v = u8(bit_lo >> 24)
+	c.buf[125].v = u8(bit_lo >> 16)
+	c.buf[126].v = u8(bit_lo >> 8)
+	c.buf[127].v = u8(bit_lo)
 	c.compress()
 	for i := 0; i < num_words; i++ {
-		w := c.state[i]
+		w := c.state[i].v
 		dst[i * 8] = u8(w >> 56)
 		dst[i * 8 + 1] = u8(w >> 48)
 		dst[i * 8 + 2] = u8(w >> 40)
@@ -1990,10 +2028,10 @@ fn (mut c Sha512Ctx) finish_into(mut dst []u8, num_words int) {
 
 fn (mut c Sha512Ctx) zeroize() {
 	for i := 0; i < 8; i++ {
-		c.state[i] = 0
+		c.state[i].v = 0
 	}
 	for i := 0; i < 128; i++ {
-		c.buf[i] = 0
+		c.buf[i].v = 0
 	}
 	c.total_lo = 0
 	c.total_hi = 0

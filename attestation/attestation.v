@@ -434,12 +434,13 @@ pub fn appraise(evidence AttestationEvidence, endorsements []Endorsement, refs R
 	}
 	now_ts := policy.clock.now_wall()!
 	now := now_ts.unix_seconds()
-	if evidence.issued_at_unix > now
-		&& (evidence.issued_at_unix - now) > policy.max_future_skew_sec {
+	if now <= max_i64 - policy.max_future_skew_sec
+		&& evidence.issued_at_unix > now + policy.max_future_skew_sec {
 		return make_appraisal_result(.future_timestamp, policy.policy_version, evidence.platform,
 			0, total_exp, 'evidence issued_at exceeds max_future_skew_sec')
 	}
-	if now > evidence.issued_at_unix && (now - evidence.issued_at_unix) > policy.max_age_sec {
+	if evidence.issued_at_unix <= max_i64 - policy.max_age_sec
+		&& now > evidence.issued_at_unix + policy.max_age_sec {
 		return make_appraisal_result(.stale, policy.policy_version, evidence.platform,
 			0, total_exp, 'evidence exceeded max_age_sec')
 	}

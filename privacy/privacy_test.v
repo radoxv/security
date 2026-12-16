@@ -392,11 +392,15 @@ fn test_consent_store_concurrent_grants_and_checks() ! {
 		mc.destroy()
 	}
 	mut consents := &ConsentStore{}
+	consents_val := new_consent_store(ConsentStoreConfig{
+		max_records: 16
+		clock:       clk
+	}) or {
+		unsafe { free(consents) }
+		return err
+	}
 	unsafe {
-		*consents = new_consent_store(ConsentStoreConfig{
-			max_records: 16
-			clock:       clk
-		})!
+		*consents = consents_val
 	}
 	defer {
 		consents.destroy()
@@ -410,8 +414,14 @@ fn test_consent_store_concurrent_grants_and_checks() ! {
 	for i := 0; i < 4; i++ {
 		threads << spawn consent_worker(mut consents, i)
 	}
-	for t in threads {
-		res := t.wait()
+	mut results := []int{len: 4, cap: 4}
+	defer {
+		unsafe { results.free() }
+	}
+	for i := 0; i < threads.len; i++ {
+		results[i] = threads[i].wait()
+	}
+	for res in results {
 		assert res == 0
 	}
 }
@@ -697,13 +707,17 @@ fn test_policy_indexed_lookup_concurrent_tsan() ! {
 		unsafe { (&array(&rules)).free() }
 	}
 	mut pol := &PrivacyPolicy{}
+	pol_val := new_privacy_policy(PrivacyPolicyConfig{
+		version:           'tsan-v1'
+		rules:             rules
+		default_transform: .redact
+		max_fields:        8
+	}) or {
+		unsafe { free(pol) }
+		return err
+	}
 	unsafe {
-		*pol = new_privacy_policy(PrivacyPolicyConfig{
-			version:           'tsan-v1'
-			rules:             rules
-			default_transform: .redact
-			max_fields:        8
-		})!
+		*pol = pol_val
 	}
 	defer {
 		pol.destroy()
@@ -727,12 +741,16 @@ fn test_policy_indexed_lookup_concurrent_tsan() ! {
 		unsafe { (&array(&specs)).free() }
 	}
 	mut sc := &schema.Schema{}
+	sc_val := schema.new_schema('tsan_evt', schema.SchemaVersion{ major: 1, minor: 0, patch: 0 },
+		specs, schema.SchemaLimits{
+			max_fields:     8
+			max_name_bytes: 64
+		}) or {
+		unsafe { free(sc) }
+		return err
+	}
 	unsafe {
-		*sc = schema.new_schema('tsan_evt', schema.SchemaVersion{ major: 1, minor: 0, patch: 0 },
-			specs, schema.SchemaLimits{
-				max_fields:     8
-				max_name_bytes: 64
-			})!
+		*sc = sc_val
 	}
 	defer {
 		sc.destroy()
@@ -750,7 +768,14 @@ fn test_policy_indexed_lookup_concurrent_tsan() ! {
 	for _ in 0 .. 4 {
 		threads << spawn policy_read_worker(pol, sc, rref, 16)
 	}
-	for t in threads {
-		assert t.wait() == 0
+	mut results := []int{len: 4, cap: 4}
+	defer {
+		unsafe { results.free() }
+	}
+	for i := 0; i < threads.len; i++ {
+		results[i] = threads[i].wait()
+	}
+	for res in results {
+		assert res == 0
 	}
 }

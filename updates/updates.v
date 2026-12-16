@@ -386,13 +386,22 @@ fn decode_journal_record(raw []u8) !JournalSlotRecord {
 		return errors.new_literal(err_journal_failed, .corrupt, 'truncated updater journal record')
 	}
 	tag := raw[0]
+	if tag < u8(1) || tag > u8(5) {
+		return errors.new_literal(err_journal_failed, .corrupt, 'unknown updater journal record tag')
+	}
 	ver := SemVer{
 		major: read_u32_be(raw, 1)
 		minor: read_u32_be(raw, 5)
 		patch: read_u32_be(raw, 9)
 	}
+	if ver.major == 0 && ver.minor == 0 && ver.patch == 0 {
+		return errors.new_literal(err_journal_failed, .corrupt, 'invalid zero version in journal record')
+	}
 	epoch := read_u64_be(raw, 13)
 	highest := read_u64_be(raw, 21)
+	if epoch == 0 || highest < epoch {
+		return errors.new_literal(err_journal_failed, .corrupt, 'invalid epoch or highest_seen_epoch in journal record')
+	}
 	pver := SemVer{
 		major: read_u32_be(raw, 29)
 		minor: read_u32_be(raw, 33)
@@ -400,14 +409,21 @@ fn decode_journal_record(raw []u8) !JournalSlotRecord {
 	}
 	pepoch := read_u64_be(raw, 41)
 	has_prev := raw[49] != 0
+	if has_prev && ((pver.major == 0 && pver.minor == 0 && pver.patch == 0) || pepoch == 0) {
+		return errors.new_literal(err_journal_failed, .corrupt, 'invalid previous slot in journal record')
+	}
 	dig := digest_from_slice(raw[50..82])!
 	mut pdig := inspect.Digest{}
 	if has_prev {
 		pdig = digest_from_slice(raw[82..114])!
 	}
-	tlen := int(read_u32_be(raw, 114))
-	if tlen < 0 || 118 + tlen != raw.len {
+	tlen_u32 := read_u32_be(raw, 114)
+	if u64(tlen_u32) != u64(raw.len - 118) {
 		return errors.new_literal(err_journal_failed, .corrupt, 'invalid ticket length in journal record')
+	}
+	tlen := int(tlen_u32)
+	if tag == u8(5) && (tlen == 0 || tlen > 256) {
+		return errors.new_literal(err_journal_failed, .corrupt, 'rollback journal record requires valid ticket_id')
 	}
 	mut tid := ''
 	if tlen > 0 {
@@ -818,6 +834,7 @@ pub fn (mut u Updater) recover() !RecoveryReport {
 	mut cur_e := u.init_epoch
 	mut cur_d := u.init_digest
 	mut highest := u.init_epoch
+	mut journal_highest := u64(0)
 	mut prev_v := SemVer{}
 	mut prev_e := u64(0)
 	mut prev_d := inspect.Digest{}
@@ -850,11 +867,21 @@ pub fn (mut u Updater) recover() !RecoveryReport {
 		if decoded.tag == u8(1) || decoded.tag == u8(2) || decoded.tag == u8(3) {
 			trailing_incomplete = true
 		} else if decoded.tag == u8(4) {
+			if decoded.epoch < journal_highest {
+				if decoded.ticket_id.len > 0 {
+					unsafe { decoded.ticket_id.free() }
+				}
+				cursor.destroy()
+				return errors.new_literal(err_journal_failed, .corrupt, 'commit journal record violates monotonic epoch')
+			}
 			trailing_incomplete = false
 			last_stable_state = .committed
 			cur_v = decoded.version
 			cur_e = decoded.epoch
 			cur_d = decoded.digest
+			if decoded.highest_seen_epoch > journal_highest {
+				journal_highest = decoded.highest_seen_epoch
+			}
 			if decoded.highest_seen_epoch > highest {
 				highest = decoded.highest_seen_epoch
 			}
@@ -868,6 +895,9 @@ pub fn (mut u Updater) recover() !RecoveryReport {
 			cur_v = decoded.version
 			cur_e = decoded.epoch
 			cur_d = decoded.digest
+			if decoded.highest_seen_epoch > journal_highest {
+				journal_highest = decoded.highest_seen_epoch
+			}
 			if decoded.highest_seen_epoch > highest {
 				highest = decoded.highest_seen_epoch
 			}

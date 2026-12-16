@@ -625,3 +625,149 @@ fn test_nonce_guard_max_u64_and_persist_failure_rollback() ! {
 		assert b == 0x55
 	}
 }
+
+fn test_nonce_guard_persisted_max_u64_rejected_and_hkdf_max_boundary() ! {
+	// Crash-persisted NonceGuard MUST reject counter ranges reaching max_u64 because
+	// next_counter = cur + 1 cannot be represented without clamping to cur (nonce reuse on crash).
+	mut pst := PersistState{}
+	if mut bad_g := new_nonce_guard(NonceGuardConfig{
+		key_id:        'k-max-persist'
+		prefix_u32:    u32(0x01020304)
+		start_counter: max_u64
+		persist_fn:    mock_persist_fn
+		persist_data:  &pst
+		policy:        NoncePolicy{
+			mode:                      .monotonic_counter_96
+			max_messages:              1
+			rekey_threshold:           1
+			require_crash_persistence: true
+		}
+	})
+	{
+		bad_g.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut bad_g2 := new_nonce_guard(NonceGuardConfig{
+		key_id:        'k-max-persist-2'
+		prefix_u32:    u32(0x01020304)
+		start_counter: max_u64 - u64(1)
+		persist_fn:    mock_persist_fn
+		persist_data:  &pst
+		policy:        NoncePolicy{
+			mode:            .monotonic_counter_96
+			max_messages:    2
+			rekey_threshold: 1
+		}
+	})
+	{
+		bad_g2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	// start_counter = max_u64 - 1, max_messages = 1 has next_counter = max_u64 > cur, so it succeeds.
+	mut ok_g := new_nonce_guard(NonceGuardConfig{
+		key_id:        'k-max-minus-1'
+		prefix_u32:    u32(0x01020304)
+		start_counter: max_u64 - u64(1)
+		persist_fn:    mock_persist_fn
+		persist_data:  &pst
+		policy:        NoncePolicy{
+			mode:                      .monotonic_counter_96
+			max_messages:              1
+			rekey_threshold:           1
+			require_crash_persistence: true
+		}
+	})!
+	defer {
+		ok_g.destroy()
+	}
+	mut nonce_buf := []u8{len: 12, cap: 12}
+	defer {
+		unsafe { nonce_buf.free() }
+	}
+	assert ok_g.next_nonce_into(mut nonce_buf)! == 12
+	assert pst.calls == 1 && pst.last == max_u64
+
+	// HKDF-Expand exact maximum length (255 * 32 = 8160) succeeds and matches independent
+	// RFC 5869 block 255 T(255) = HMAC-SHA-256(PRK, T(254) || info || 0xff); 8161 fails atomically.
+	prk := []u8{len: 32, cap: 32, init: u8(0x11)}
+	info := [u8(0x01), 0x02]
+	mut okm_max := []u8{len: hkdf_sha256_max_bytes, cap: hkdf_sha256_max_bytes}
+	mut okm_over := []u8{len: hkdf_sha256_max_bytes + 1, cap: hkdf_sha256_max_bytes + 1, init: u8(0xaa)}
+	defer {
+		unsafe {
+			prk.free()
+			info.free()
+			okm_max.free()
+			okm_over.free()
+		}
+	}
+	assert hkdf_sha256_expand_into(prk, info, mut okm_max)! == hkdf_sha256_max_bytes
+	mut block255_in := []u8{len: 32 + info.len + 1, cap: 32 + info.len + 1}
+	mut exp_t255 := []u8{len: 32, cap: 32}
+	defer {
+		unsafe {
+			block255_in.free()
+			exp_t255.free()
+		}
+	}
+	for i := 0; i < 32; i++ {
+		block255_in[i] = okm_max[253 * 32 + i]
+	}
+	for i := 0; i < info.len; i++ {
+		block255_in[32 + i] = info[i]
+	}
+	block255_in[32 + info.len] = u8(255)
+	assert hmac_sha256_into(prk, block255_in, mut exp_t255)! == 32
+	for i := 0; i < 32; i++ {
+		assert okm_max[254 * 32 + i] == exp_t255[i]
+	}
+	if _ := hkdf_sha256_expand_into(prk, info, mut okm_over) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	for b in okm_over {
+		assert b == u8(0xaa)
+	}
+}
+
+fn test_sha_ctx_zeroize_and_constant_time_equal_boundaries() ! {
+	mut s256 := sha256_ctx_new()
+	msg := 'secret-hmac-input'.bytes()
+	defer {
+		unsafe { msg.free() }
+	}
+	s256.update(msg)
+	s256.zeroize()
+	for i := 0; i < 8; i++ {
+		assert s256.state[i].v == 0
+	}
+	for i := 0; i < 64; i++ {
+		assert s256.buf[i].v == 0
+	}
+	assert s256.total == 0 && s256.buf_len == 0
+
+	mut s512 := sha512_ctx_new()
+	s512.update(msg)
+	s512.zeroize()
+	for i := 0; i < 8; i++ {
+		assert s512.state[i].v == 0
+	}
+	for i := 0; i < 128; i++ {
+		assert s512.buf[i].v == 0
+	}
+	assert s512.total_lo == 0 && s512.total_hi == 0 && s512.buf_len == 0
+
+	empty_a := []u8{}
+	empty_b := []u8{}
+	assert constant_time_equal(empty_a, empty_b)
+	assert !constant_time_equal(empty_a, msg)
+	assert constant_time_equal(msg, msg)
+}
