@@ -4,6 +4,25 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.1
+
+- **`security.policy`:** accelerate `new_policy_set` and `authorize` with an
+  `O(R log R)` bottom-up merge sort for canonical digest computation and
+  duplicate-ID checks, internal effect-partitioned rule layout (`[deny sorted
+  by id, allow sorted by id]`), and an adaptive immutable bitmap inverted index
+  (`R <= 32` linear scan with no bitmap-index allocation or build cost; `R > 32`
+  `[]u64` bitset intersection across `issuer`, `tenant_id`, `action_verb`,
+  `resource_kind`, `subject` + wildcard, `role` + wildcard, and incremental
+  ancestor-prefix hashing + `'/'` root slot, with trimmed `[lo_word..hi_word]`
+  storage, inline single-rule slots, sparse posting slots for wide-span rare
+  keys, and fallback to linear scan above internal index caps). Preserves
+  linear evaluation semantics (verified by differential oracle tests),
+  order-independent SHA-256 `digest()`, default-deny, explicit-deny dominance,
+  strict `>` expiry, zero-mutation concurrent read-only `authorize()` (adding
+  `policy/policy_test.v` to `make tsan`, 0 races under Linux GCC TSan), and
+  idempotent `PolicySet.destroy()` under `-gc none` (0 leaks under Linux GCC
+  ASan/LSan/UBSan).
+
 ## 0.2.0
 
 - **`security.inventory`:** add deterministic `O(N log N)` sort-merge

@@ -64,7 +64,7 @@ lsan: vmod-shim
 # Run concurrent test binaries under Linux GCC ThreadSanitizer (-gc none).
 tsan: vmod-shim
 	@mkdir -p .build/tsan
-	@for f in security_test.v primitives/primitives_test.v inventory/inventory_test.v capabilities/capabilities_test.v secrets/secrets_test.v identity/identity_test.v sandbox/sandbox_test.v updates/updates_test.v privacy/privacy_test.v privacy_compute/privacy_compute_test.v; do \
+	@for f in security_test.v primitives/primitives_test.v inventory/inventory_test.v capabilities/capabilities_test.v policy/policy_test.v secrets/secrets_test.v identity/identity_test.v sandbox/sandbox_test.v updates/updates_test.v privacy/privacy_test.v privacy_compute/privacy_compute_test.v; do \
 		test -f "$$f" || { echo "missing required TSan test file: $$f" >&2; exit 1; }; \
 		slug="$${f%.v}"; \
 		slug="$${slug//\//_}"; \

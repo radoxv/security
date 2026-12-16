@@ -114,7 +114,7 @@ evaluation and redacted hash-chained audit logs (verified leak-free under
 | [Secrets](docs/modules/secrets.md) | `import security.secrets` | Scoped secret store with best-effort `memory.zeroize_bytes` cleanup |
 | [Identity](docs/modules/identity.md) | `import security.identity` | OIDC/JWT verification, claim validation, and session revocation |
 | [Capabilities](docs/modules/capabilities.md) | `import security.capabilities` | In-process object capabilities with scoped attenuation and cascading revocation |
-| [Policy](docs/modules/policy.md) | `import security.policy` | Default-deny ABAC/RBAC rule sets with versioned policy evaluation |
+| [Policy](docs/modules/policy.md) | `import security.policy` | Default-deny ABAC/RBAC rule sets with versioned, adaptively bitmap-indexed policy evaluation |
 
 </details>
 

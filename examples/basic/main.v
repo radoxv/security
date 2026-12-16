@@ -32,7 +32,7 @@ fn demo_sig_verify(_ voidptr, _ []u8, _ []u8, sig []u8) !bool {
 }
 
 fn run() ! {
-	assert security.version == '0.2.0'
+	assert security.version == '0.2.1'
 	primitives.run_builtin_kat()!
 	pqc_params := pqc.params_for(.ml_kem_768)!
 	assert pqc_params.public_key_bytes == 1184
@@ -377,7 +377,7 @@ fn run() ! {
 		upd.destroy()
 	}
 	assert !upd.owns_secure_boot_anchor()
-	println('security 0.2.0 basic example ok')
+	println('security 0.2.1 basic example ok')
 }
 
 fn main() {
