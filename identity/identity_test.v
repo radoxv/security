@@ -551,3 +551,286 @@ fn test_session_store_concurrent_create_check_revoke_tsan() ! {
 
 	assert w0.ok && w1.ok && w2.ok
 }
+
+fn fixed_entropy_fill(mut dst []u8, _ voidptr) ! {
+	for i := 0; i < dst.len; i++ {
+		dst[i] = u8(0xab)
+	}
+}
+
+fn sign_raw_hs256_payload(hdr_json string, pay_json string, key &primitives.Key) !string {
+	hdr_bytes := unsafe { hdr_json.str.vbytes(hdr_json.len) }
+	pay_bytes := unsafe { pay_json.str.vbytes(pay_json.len) }
+	hdr_b64 := b64url_encode(hdr_bytes)
+	pay_b64 := b64url_encode(pay_bytes)
+	defer {
+		unsafe {
+			hdr_b64.free()
+			pay_b64.free()
+		}
+	}
+	si_len := hdr_b64.len + 1 + pay_b64.len
+	mut si := []u8{len: si_len, cap: si_len}
+	defer {
+		unsafe { si.free() }
+	}
+	for i := 0; i < hdr_b64.len; i++ {
+		si[i] = hdr_b64[i]
+	}
+	si[hdr_b64.len] = `.`
+	for i := 0; i < pay_b64.len; i++ {
+		si[hdr_b64.len + 1 + i] = pay_b64[i]
+	}
+	mut mac := []u8{len: primitives.sha256_bytes, cap: primitives.sha256_bytes}
+	defer {
+		unsafe { mac.free() }
+	}
+	primitives.hmac_sha256_with_key_into(key, si, true, mut mac)!
+	sig_b64 := b64url_encode(mac)
+	defer {
+		unsafe { sig_b64.free() }
+	}
+	total_len := si_len + 1 + sig_b64.len
+	mut out := []u8{len: total_len, cap: total_len}
+	defer {
+		unsafe { out.free() }
+	}
+	for i := 0; i < si_len; i++ {
+		out[i] = si[i]
+	}
+	out[si_len] = `.`
+	for i := 0; i < sig_b64.len; i++ {
+		out[si_len + 1 + i] = sig_b64[i]
+	}
+	return out.bytestr()
+}
+
+fn test_jwt_hardening_skew_overflow_nbf_gt_exp_large_payload_and_session_collision() ! {
+	mut key := make_test_hmac_key()!
+	defer {
+		key.destroy()
+	}
+	// Pre-1970 wall clock (now = -10) with nbf = max_i64 must reject without signed i64 overflow UB.
+	wall_neg := clock.new_timestamp(-10, 0, 0, .utc_z, 0, .manual)!
+	mut mc_neg := clock.new_manual_clock(wall_neg, 1_000)!
+	defer {
+		mc_neg.destroy()
+	}
+	clk_neg := observe.manual_clock_ref(mc_neg)!
+	iss := ['https://idp.acme.test']
+	algs := [TokenAlg.hs256]
+	defer {
+		unsafe {
+			(&array(&iss)).free()
+			algs.free()
+		}
+	}
+	mut v_neg := new_token_verifier(VerifierConfig{
+		allowed_issuers:    iss
+		expected_audience:  'api.acme.test'
+		allowed_algs:       algs
+		max_clock_skew_sec: 30
+		max_token_bytes:    4096
+		require_nonce:      false
+		require_jti:        false
+		clock:              clk_neg
+	})!
+	defer {
+		v_neg.destroy()
+	}
+	tok_nbf_max := sign_raw_hs256_payload('{"alg":"HS256","typ":"JWT"}', '{"sub":"alice","iss":"https://idp.acme.test","aud":"api.acme.test","tenant":"acme","exp":9223372036854775807,"nbf":9223372036854775807}',
+		&key)!
+	defer {
+		unsafe { tok_nbf_max.free() }
+	}
+	if mut c := v_neg.verify_hs256(tok_nbf_max, 'https://idp.acme.test', &key, '') {
+		c.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_token_not_yet_valid
+		errors.destroy_error(err)
+	}
+
+	// Contradictory token with nbf > exp must be rejected even when within clock skew.
+	wall := clock.new_timestamp(1_700_000_050, 0, 0, .utc_z, 0, .manual)!
+	mut mc := clock.new_manual_clock(wall, 1_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut v := new_token_verifier(VerifierConfig{
+		allowed_issuers:    iss
+		expected_audience:  'api.acme.test'
+		allowed_algs:       algs
+		max_clock_skew_sec: 120
+		max_token_bytes:    4096
+		require_nonce:      false
+		require_jti:        false
+		clock:              clk
+	})!
+	defer {
+		v.destroy()
+	}
+	tok_nbf_gt_exp := sign_raw_hs256_payload('{"alg":"HS256","typ":"JWT"}', '{"sub":"alice","iss":"https://idp.acme.test","aud":"api.acme.test","tenant":"acme","exp":1700000000,"nbf":1700000100}',
+		&key)!
+	defer {
+		unsafe { tok_nbf_gt_exp.free() }
+	}
+	if mut c := v.verify_hs256(tok_nbf_gt_exp, 'https://idp.acme.test', &key, '') {
+		c.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_token
+		errors.destroy_error(err)
+	}
+
+	// Empty role element inside JWT payload roles array must be rejected fail-closed.
+	tok_empty_role := sign_raw_hs256_payload('{"alg":"HS256","typ":"JWT"}', '{"sub":"alice","iss":"https://idp.acme.test","aud":"api.acme.test","tenant":"acme","exp":1700000500,"roles":[""]}',
+		&key)!
+	defer {
+		unsafe { tok_empty_role.free() }
+	}
+	if mut c := v.verify_hs256(tok_empty_role, 'https://idp.acme.test', &key, '') {
+		c.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_token
+		errors.destroy_error(err)
+	}
+
+	// Signing-side empty role in ClaimsInput.roles must be rejected fail-closed.
+	empty_roles := ['']
+	defer {
+		unsafe { (&array(&empty_roles)).free() }
+	}
+	if bad_tok := sign_hs256_token(ClaimsInput{
+		key_id:   'kid-hs256-1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		exp_unix: 1_700_000_500
+		roles:    empty_roles
+	}, &key, 4096)
+	{
+		unsafe { bad_tok.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_token
+		errors.destroy_error(err)
+	}
+
+	// Small max_bytes maps header and payload encoder limits to err_limit_exceeded.
+	if bad_tok := sign_hs256_token(ClaimsInput{
+		key_id:   'kid-hs256-1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		exp_unix: 1_700_000_500
+	}, &key, 16)
+	{
+		unsafe { bad_tok.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	if bad_tok := sign_hs256_token(ClaimsInput{
+		key_id:   'kid-hs256-1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		exp_unix: 1_700_000_500
+	}, &key, 80)
+	{
+		unsafe { bad_tok.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	// Invalid UTF-8 claim string maps encoder error to err_invalid_token.
+	bad_utf8_bytes := [u8(0xff), u8(0xfe)]
+	bad_utf8 := bad_utf8_bytes.bytestr()
+	defer {
+		unsafe {
+			bad_utf8_bytes.free()
+			bad_utf8.free()
+		}
+	}
+	if bad_tok := sign_hs256_token(ClaimsInput{
+		key_id:   'kid-hs256-1'
+		sub:      bad_utf8
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		exp_unix: 1_700_000_500
+	}, &key, 4096)
+	{
+		unsafe { bad_tok.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_token
+		errors.destroy_error(err)
+	}
+
+	// Valid JWT payload > 512 bytes (well within max_bytes = 4096) must sign and verify cleanly.
+	mut big_roles := []string{cap: 40}
+	unsafe { big_roles.flags.set(.noslices) }
+	defer {
+		unsafe { (&array(&big_roles)).free() }
+	}
+	for i := 0; i < 40; i++ {
+		big_roles << 'department-engineering-role-entry'
+	}
+	tok_big := sign_hs256_token(ClaimsInput{
+		key_id:   'kid-hs256-1'
+		sub:      'alice'
+		iss:      'https://idp.acme.test'
+		aud:      'api.acme.test'
+		tenant:   'acme'
+		exp_unix: 1_700_000_500
+		roles:    big_roles
+	}, &key, 4096)!
+	defer {
+		unsafe { tok_big.free() }
+	}
+	mut c_big := v.verify_hs256(tok_big, 'https://idp.acme.test', &key, '')!
+	defer {
+		c_big.destroy()
+	}
+	assert c_big.roles.len == 40
+
+	// SessionStore must fail closed with err_entropy_unavailable on ID collision AND preserve
+	// existing expired sessions untouched when create() fails on a full store (error-atomicity).
+	const_ent := primitives.custom_entropy(fixed_entropy_fill, unsafe { nil })!
+	mut store := new_session_store(SessionStoreConfig{
+		max_sessions:    1
+		default_ttl_sec: 10
+		clock:           clk
+		entropy:         const_ent
+	})!
+	defer {
+		store.destroy()
+	}
+	sid_first := store.create(&c_big, 10)!
+	defer {
+		unsafe { sid_first.free() }
+	}
+	assert store.status(sid_first)! == .active
+	// Advance clock so sid_first is expired and store is at capacity (1/1).
+	mc.advance(20 * time.second)!
+	assert store.status(sid_first)! == .expired
+	if sid_dup := store.create(&c_big, 60) {
+		unsafe { sid_dup.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == primitives.err_entropy_unavailable
+		errors.destroy_error(err)
+	}
+	// Error-atomicity: failed create() must NOT have evicted sid_first.
+	assert store.status(sid_first)! == .expired
+}

@@ -436,9 +436,9 @@ fn test_rollback_ticket_replay_blocked_across_file_reopen() ! {
 
 struct UpdaterStopFlag {
 mut:
-	mtx         &sync.Mutex = unsafe { nil }
-	ready_count int
-	done        bool
+	mtx      &sync.Mutex     = unsafe { nil }
+	ready_wg &sync.WaitGroup = unsafe { nil }
+	done     bool
 }
 
 struct UpdaterReaderArgs {
@@ -452,25 +452,25 @@ mut:
 fn updater_reader_worker(args &UpdaterReaderArgs) {
 	mut a := unsafe { args }
 	mut marked_ready := false
+	defer {
+		if !marked_ready {
+			a.stop.ready_wg.done()
+		}
+	}
 	for {
 		v := a.upd.current_version()
 		e := a.upd.current_epoch()
 		h := a.upd.highest_epoch()
 		st := a.upd.state()
 		if v.major == 0 || e == 0 || h < e || st == .unset {
-			if !marked_ready {
-				a.stop.mtx.lock()
-				a.stop.ready_count++
-				a.stop.mtx.unlock()
-			}
 			return
 		}
 		a.reads++
-		a.stop.mtx.lock()
 		if !marked_ready {
 			marked_ready = true
-			a.stop.ready_count++
+			a.stop.ready_wg.done()
 		}
+		a.stop.mtx.lock()
 		done := a.stop.done
 		a.stop.mtx.unlock()
 		if done {
@@ -478,24 +478,6 @@ fn updater_reader_worker(args &UpdaterReaderArgs) {
 		}
 	}
 	a.ok = true
-}
-
-fn wait_updater_readers_ready(mut stop UpdaterStopFlag, expected int) bool {
-	start := time.sys_mono_now()
-	for {
-		stop.mtx.lock()
-		rc := stop.ready_count
-		stop.mtx.unlock()
-		if rc >= expected {
-			return true
-		}
-		now := time.sys_mono_now()
-		if now >= start && (now - start) >= u64(5_000_000_000) {
-			return false
-		}
-		time.sleep(100 * time.microsecond)
-	}
-	return false
 }
 
 fn test_updater_concurrent_install_and_queries_tsan() ! {
@@ -596,8 +578,11 @@ fn test_updater_concurrent_install_and_queries_tsan() ! {
 
 	mut smtx := &sync.Mutex{}
 	smtx.init()
+	mut ready_wg := sync.new_waitgroup()
+	ready_wg.add(2)
 	mut stop := &UpdaterStopFlag{
-		mtx: smtx
+		mtx:      smtx
+		ready_wg: ready_wg
 	}
 	mut r0 := &UpdaterReaderArgs{
 		upd:  upd
@@ -610,6 +595,7 @@ fn test_updater_concurrent_install_and_queries_tsan() ! {
 	defer {
 		smtx.destroy()
 		unsafe {
+			free(ready_wg)
 			free(smtx)
 			free(stop)
 			free(r0)
@@ -618,7 +604,7 @@ fn test_updater_concurrent_install_and_queries_tsan() ! {
 	}
 	t0 := spawn updater_reader_worker(r0)
 	t1 := spawn updater_reader_worker(r1)
-	readers_ready := wait_updater_readers_ready(mut stop, 2)
+	ready_wg.wait()
 
 	mut ctx := bctx.background()
 	mut inst2_ok := true
@@ -644,7 +630,6 @@ fn test_updater_concurrent_install_and_queries_tsan() ! {
 	t0.wait()
 	t1.wait()
 
-	assert readers_ready
 	assert inst2_ok && inst3_ok && rec_ok
 	assert r0.ok && r1.ok
 	assert r0.reads > 0 && r1.reads > 0
@@ -652,4 +637,313 @@ fn test_updater_concurrent_install_and_queries_tsan() ! {
 	assert upd.current_epoch() == 3
 	assert upd.highest_epoch() == 3
 	assert upd.state() == .committed
+}
+
+fn assert_decode_journal_fails(raw []u8) {
+	if rec := decode_journal_record(raw) {
+		if rec.ticket_id.len > 0 {
+			unsafe { rec.ticket_id.free() }
+		}
+		assert false
+	} else {
+		assert errors.code_of(err) == err_journal_failed
+		errors.destroy_error(err)
+	}
+}
+
+fn test_decode_journal_record_tamper_and_overflow_rejection() ! {
+	mut art := [u8(1), 2, 3, 4]
+	defer {
+		unsafe { art.free() }
+	}
+	dig := inspect.sha256_bytes(art)
+
+	// Large ticket_id u32 length field (0x7fffff90, which would overflow 32-bit 118 + tlen) fails cleanly.
+	mut bad_tlen_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{1, 1, 0}
+		epoch:              2
+		highest_seen_epoch: 2
+		prev_version:       SemVer{1, 0, 0}
+		prev_epoch:         1
+		has_prev:           true
+		digest:             dig
+		prev_digest:        dig
+	})
+	defer {
+		unsafe { bad_tlen_raw.free() }
+	}
+	bad_tlen_raw[114] = u8(0x7f)
+	bad_tlen_raw[115] = u8(0xff)
+	bad_tlen_raw[116] = u8(0xff)
+	bad_tlen_raw[117] = u8(0x90)
+	assert_decode_journal_fails(bad_tlen_raw)
+
+	// Unknown tags (0 and 6) must be rejected.
+	mut tag0_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(0)
+		version:            SemVer{1, 1, 0}
+		epoch:              2
+		highest_seen_epoch: 2
+		digest:             dig
+	})
+	mut tag6_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(6)
+		version:            SemVer{1, 1, 0}
+		epoch:              2
+		highest_seen_epoch: 2
+		digest:             dig
+	})
+	defer {
+		unsafe {
+			tag0_raw.free()
+			tag6_raw.free()
+		}
+	}
+	assert_decode_journal_fails(tag0_raw)
+	assert_decode_journal_fails(tag6_raw)
+
+	// Zero version, zero epoch, highest < epoch, invalid previous slots, and invalid rollback tickets must fail.
+	mut zero_ver_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{0, 0, 0}
+		epoch:              2
+		highest_seen_epoch: 2
+		digest:             dig
+	})
+	mut zero_epoch_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{1, 1, 0}
+		epoch:              0
+		highest_seen_epoch: 2
+		digest:             dig
+	})
+	mut bad_high_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{1, 1, 0}
+		epoch:              3
+		highest_seen_epoch: 2
+		digest:             dig
+	})
+	mut bad_prev_ver_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{1, 1, 0}
+		epoch:              2
+		highest_seen_epoch: 2
+		prev_version:       SemVer{0, 0, 0}
+		prev_epoch:         1
+		has_prev:           true
+		digest:             dig
+		prev_digest:        dig
+	})
+	mut bad_prev_ep_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{1, 1, 0}
+		epoch:              2
+		highest_seen_epoch: 2
+		prev_version:       SemVer{1, 0, 0}
+		prev_epoch:         0
+		has_prev:           true
+		digest:             dig
+		prev_digest:        dig
+	})
+	mut ticketless_rb_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(5)
+		version:            SemVer{1, 0, 0}
+		epoch:              1
+		highest_seen_epoch: 2
+		digest:             dig
+		ticket_id:          ''
+	})
+	mut long_tid_bytes := []u8{len: 257, cap: 257, init: u8(`t`)}
+	long_tid := long_tid_bytes.bytestr()
+	mut long_rb_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(5)
+		version:            SemVer{1, 0, 0}
+		epoch:              1
+		highest_seen_epoch: 2
+		digest:             dig
+		ticket_id:          long_tid
+	})
+	defer {
+		unsafe {
+			zero_ver_raw.free()
+			zero_epoch_raw.free()
+			bad_high_raw.free()
+			bad_prev_ver_raw.free()
+			bad_prev_ep_raw.free()
+			ticketless_rb_raw.free()
+			long_tid_bytes.free()
+			long_tid.free()
+			long_rb_raw.free()
+		}
+	}
+	assert_decode_journal_fails(zero_ver_raw)
+	assert_decode_journal_fails(zero_epoch_raw)
+	assert_decode_journal_fails(bad_high_raw)
+	assert_decode_journal_fails(bad_prev_ver_raw)
+	assert_decode_journal_fails(bad_prev_ep_raw)
+	assert_decode_journal_fails(ticketless_rb_raw)
+	assert_decode_journal_fails(long_rb_raw)
+
+	// Corrupt commit record violating monotonic epoch in journal fails recover() atomically.
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	prov := make_upd_provider()!
+	mut pub_key := []u8{len: 32, cap: 32, init: u8(0x44)}
+	mut art2 := []u8{len: 8, cap: 8, init: u8(0x02)}
+	mut dummy_sig := []u8{len: 32, cap: 32, init: u8(0x0c)}
+	unsafe {
+		pub_key.flags.set(.noslices)
+		art2.flags.set(.noslices)
+		dummy_sig.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			pub_key.free()
+			art2.free()
+			dummy_sig.free()
+		}
+	}
+	dig2 := inspect.sha256_bytes(art2)
+	mut u := open_memory(UpdaterConfig{
+		updater_id:         'node-tamper'
+		initial_version:    SemVer{1, 0, 0}
+		initial_epoch:      1
+		initial_digest:     dig
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .forbid_rollback
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .memory_only
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  8192
+		clock:              clk_ref
+	})!
+	defer {
+		u.destroy()
+	}
+	mut ctx := bctx.background()
+	pkg2_u := ReleasePackage{
+		version:         SemVer{1, 1, 0}
+		security_epoch:  2
+		artifact_digest: dig2
+		expires_at_unix: 1700003600
+		key_id:          'upd-k1'
+		signature:       dummy_sig
+	}
+	mut sig2 := sign_pkg(pub_key, pkg2_u)!
+	defer {
+		unsafe { sig2.free() }
+	}
+	u.install(mut ctx, ReleasePackage{
+		...pkg2_u
+		signature: sig2
+	}, art2)!
+	mut regressed_raw := encode_journal_record(JournalSlotRecord{
+		tag:                u8(4)
+		version:            SemVer{1, 0, 0}
+		epoch:              1
+		highest_seen_epoch: 2
+		digest:             dig
+	})
+	defer {
+		unsafe { regressed_raw.free() }
+	}
+	_ = u.jrn.append(regressed_raw)!
+	if _ := u.recover() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_journal_failed
+		errors.destroy_error(err)
+	}
+	// Live state remains untouched after failed recover().
+	assert u.current_version() == SemVer{1, 1, 0}
+	assert u.current_epoch() == 2
+	assert u.highest_epoch() == 2
+	assert u.state() == .committed
+
+	// Valid historical journal reopened with a higher initial_epoch must replay cleanly
+	// without tripping journal-internal anti-rollback corruption.
+	tmp := os.temp_dir()
+	fname := 'radoxv_sec_upd_reopen_bump_${os.getpid()}.jrn'
+	jpath := '${tmp}${os.path_separator}${fname}'
+	if os.exists(jpath) {
+		os.rm(jpath) or { errors.destroy_error(err) }
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe {
+			tmp.free()
+			fname.free()
+			jpath.free()
+		}
+	}
+	mut u_disk := open_file(jpath, UpdaterConfig{
+		updater_id:         'node-bump'
+		initial_version:    SemVer{1, 0, 0}
+		initial_epoch:      1
+		initial_digest:     dig
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .forbid_rollback
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .fsync_data
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  8192
+		clock:              clk_ref
+	})!
+	defer {
+		u_disk.destroy()
+	}
+	u_disk.install(mut ctx, ReleasePackage{
+		...pkg2_u
+		signature: sig2
+	}, art2)!
+	u_disk.destroy()
+
+	mut u_reopen := open_file(jpath, UpdaterConfig{
+		updater_id:         'node-bump'
+		initial_version:    SemVer{2, 0, 0}
+		initial_epoch:      5
+		initial_digest:     dig2
+		version_policy:     VersionPolicy{
+			min_security_epoch: 1
+			min_compatible:     SemVer{1, 0, 0}
+			rollback_mode:      .forbid_rollback
+		}
+		trusted_algorithm:  .ed25519
+		trusted_public_key: pub_key
+		trusted_key_id:     'upd-k1'
+		sig_provider:       prov
+		durability:         .fsync_data
+		checksum:           .crc32c
+		recovery:           .strict_fail
+		max_journal_bytes:  8192
+		clock:              clk_ref
+	})!
+	defer {
+		u_reopen.destroy()
+	}
+	assert u_reopen.current_version() == SemVer{1, 1, 0}
+	assert u_reopen.current_epoch() == 2
+	assert u_reopen.highest_epoch() == 5
+	assert u_reopen.state() == .committed
 }

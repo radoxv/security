@@ -757,18 +757,28 @@ fn test_diff_inventories_concurrent_reads_tsan() ! {
 		}
 	}
 	mut inv_b := &CryptoInventory{}
-	mut inv_a := &CryptoInventory{}
+	inv_b_val := new_inventory(dig, ab, ub, lim) or {
+		unsafe { free(inv_b) }
+		return err
+	}
 	unsafe {
-		*inv_b = new_inventory(dig, ab, ub, lim)!
-		*inv_a = new_inventory(dig, aa, ua, lim)!
+		*inv_b = inv_b_val
 	}
 	defer {
 		inv_b.destroy()
+		unsafe { free(inv_b) }
+	}
+	mut inv_a := &CryptoInventory{}
+	inv_a_val := new_inventory(dig, aa, ua, lim) or {
+		unsafe { free(inv_a) }
+		return err
+	}
+	unsafe {
+		*inv_a = inv_a_val
+	}
+	defer {
 		inv_a.destroy()
-		unsafe {
-			free(inv_b)
-			free(inv_a)
-		}
+		unsafe { free(inv_a) }
 	}
 	mut threads := []thread int{cap: 4}
 	unsafe { threads.flags.set(.noslices) }
@@ -778,7 +788,14 @@ fn test_diff_inventories_concurrent_reads_tsan() ! {
 	for _ in 0 .. 4 {
 		threads << spawn diff_worker(inv_b, inv_a, 16)
 	}
-	for t in threads {
-		assert t.wait() == 0
+	mut results := []int{len: 4, cap: 4}
+	defer {
+		unsafe { results.free() }
+	}
+	for i := 0; i < threads.len; i++ {
+		results[i] = threads[i].wait()
+	}
+	for res in results {
+		assert res == 0
 	}
 }

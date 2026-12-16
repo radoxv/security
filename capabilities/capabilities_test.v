@@ -355,3 +355,23 @@ fn test_capability_registry_concurrent_delegate_check_revoke_tsan() ! {
 	assert reg.revoke(root)! == 1
 	assert is_cap_revoked_checked(mut reg, root)
 }
+
+fn test_egress_rule_rejects_url_smuggling_host_chars() ! {
+	bad_hosts := ['good.test@evil.test', 'good.test?x=1', 'good.test#frag']
+	defer {
+		unsafe { (&array(&bad_hosts)).free() }
+	}
+	for h in bad_hosts {
+		r := EgressRule{
+			scheme: 'https'
+			host:   h
+			port:   443
+		}
+		if _ := r.validate() {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+}
