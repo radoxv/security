@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/security` are documented in this file.
 
-## [Unreleased]
-
+## 0.2.2
 - **`security.primitives`:** harden stack secret zeroization in HMAC-SHA-256,
   HKDF-SHA-256, and SHA-256/384/512 contexts with `volatile` element wrappers
   (verified `volatile` C qualifiers and 0 leaks under `-gc none` ASan/LSan/UBSan),
