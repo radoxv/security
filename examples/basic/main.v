@@ -32,7 +32,7 @@ fn demo_sig_verify(_ voidptr, _ []u8, _ []u8, sig []u8) !bool {
 }
 
 fn run() ! {
-	assert security.version == '0.2.1'
+	assert security.version == '0.2.2'
 	primitives.run_builtin_kat()!
 	pqc_params := pqc.params_for(.ml_kem_768)!
 	assert pqc_params.public_key_bytes == 1184
