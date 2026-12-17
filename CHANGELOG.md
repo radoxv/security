@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/security` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.2.2
 - **`security.primitives`:** harden stack secret zeroization in HMAC-SHA-256,
   HKDF-SHA-256, and SHA-256/384/512 contexts with `volatile` element wrappers
