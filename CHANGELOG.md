@@ -4,6 +4,8 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
 - **PQC and inventory:** support all four declared SLH-DSA parameter sets in
   `Key`, reject noncanonical provider signature lengths without changing
   `dst`, freeze `PQCK` v1 for internal public-key storage, and distinguish new
