@@ -117,7 +117,7 @@ then.error_code = ""
 then.hex_output = "5051434b0001000800000020"
 
 [approval]
-behavior_ref = "dr2b:c5b9bf7015ee"
+behavior_ref = "dr2b:a3146afca1f3"
 assurance_ref = "dr2a:a973814929ac"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T12:09:40Z
+at = 2026-12-19T17:00:55Z

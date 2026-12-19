@@ -138,7 +138,7 @@ then.text_output = "crypto.aes,crypto.x509"
 then.bool_output = false
 
 [approval]
-behavior_ref = "dr2b:7fad59286317"
+behavior_ref = "dr2b:7921ce810d2f"
 assurance_ref = "dr2a:dacf3a240d01"
 by = "Lukasz Radkiewicz"
-at = 2026-12-15T11:31:08Z
+at = 2026-12-19T17:00:55Z
