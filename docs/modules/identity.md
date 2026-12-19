@@ -42,4 +42,6 @@ bounded revocable `SessionStore`.
 ## Invariants & Boundaries
 
 - Header parsing rejects duplicate JSON keys (`codec.json.DuplicateKeyPolicy.reject`) and rejects `alg=none` or unexpected algorithms before inspecting keys or claims.
+- MAC and session-entropy scratch buffers use `primitives.zeroize_bytes` before
+  release; the wipe never exceeds the supplied slice length.
 - Network OIDC discovery/JWKS fetching is out of scope of Layer-2 `security.identity`; callers supply verified keys or audited `SignatureProviderRef` instances.

@@ -60,6 +60,10 @@ pub enum AlgorithmId {
 	legacy_md5
 	legacy_sha1
 	legacy_rc4
+	slh_dsa_sha2_128f
+	slh_dsa_sha2_192s
+	slh_dsa_sha2_256s
+	x25519
 }
 
 // AlgorithmPolicyMode controls whether legacy broken algorithms are permitted for audit tagging.
@@ -112,8 +116,7 @@ pub fn is_legacy_broken(id AlgorithmId) bool {
 
 // is_pqc reports whether id is a NIST post-quantum algorithm.
 pub fn is_pqc(id AlgorithmId) bool {
-	return id == .ml_kem_512 || id == .ml_kem_768 || id == .ml_kem_1024 || id == .ml_dsa_44
-		|| id == .ml_dsa_65 || id == .ml_dsa_87 || id == .slh_dsa_sha2_128s
+	return is_kem_algorithm(id) || is_pqc_signature_algorithm(id)
 }
 
 // is_aead_algorithm reports whether id is an approved AEAD cipher suite.
@@ -123,8 +126,24 @@ pub fn is_aead_algorithm(id AlgorithmId) bool {
 
 // is_signature_algorithm reports whether id is an approved digital signature algorithm.
 pub fn is_signature_algorithm(id AlgorithmId) bool {
-	return id == .ed25519 || id == .ecdsa_p256 || id == .ml_dsa_44 || id == .ml_dsa_65
-		|| id == .ml_dsa_87 || id == .slh_dsa_sha2_128s
+	return id == .ed25519 || id == .ecdsa_p256 || is_pqc_signature_algorithm(id)
+}
+
+fn is_pqc_signature_algorithm(id AlgorithmId) bool {
+	return id == .ml_dsa_44 || id == .ml_dsa_65 || id == .ml_dsa_87 || id == .slh_dsa_sha2_128s
+		|| id == .slh_dsa_sha2_128f || id == .slh_dsa_sha2_192s || id == .slh_dsa_sha2_256s
+}
+
+// slh_dsa_sha2_sizes returns the public-key bytes, signature bytes, and NIST
+// category for a supported SLH-DSA-SHA2 set, or three zeros otherwise.
+pub fn slh_dsa_sha2_sizes(id AlgorithmId) (int, int, int) {
+	match id {
+		.slh_dsa_sha2_128s { return 32, 7856, 1 }
+		.slh_dsa_sha2_128f { return 32, 17088, 1 }
+		.slh_dsa_sha2_192s { return 48, 16224, 3 }
+		.slh_dsa_sha2_256s { return 64, 29792, 5 }
+		else { return 0, 0, 0 }
+	}
 }
 
 // is_kem_algorithm reports whether id is an approved post-quantum KEM algorithm.
@@ -158,8 +177,11 @@ pub fn validate_key_material_len(id AlgorithmId, byte_len int) ! {
 		.ml_dsa_44 { byte_len == 2560 }
 		.ml_dsa_65 { byte_len == 4032 }
 		.ml_dsa_87 { byte_len == 4896 }
-		.slh_dsa_sha2_128s { byte_len == 64 }
-		else { false }
+		.slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_sha2_192s, .slh_dsa_sha2_256s {
+			public_key_bytes, _, _ := slh_dsa_sha2_sizes(id)
+			byte_len == 2 * public_key_bytes
+		}
+		.unset, .sha256, .sha384, .sha512, .legacy_md5, .legacy_sha1, .legacy_rc4, .x25519 { false }
 	}
 	if !ok {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'key material length invalid for algorithm')
@@ -189,7 +211,16 @@ pub fn algorithm_name(id AlgorithmId) string {
 		.legacy_md5 { 'md5' }
 		.legacy_sha1 { 'sha-1' }
 		.legacy_rc4 { 'rc4' }
+		.slh_dsa_sha2_128f { 'slh-dsa-sha2-128f' }
+		.slh_dsa_sha2_192s { 'slh-dsa-sha2-192s' }
+		.slh_dsa_sha2_256s { 'slh-dsa-sha2-256s' }
+		.x25519 { 'x25519' }
 	}
+}
+
+// zeroize_bytes best-effort wipes only dst.len bytes, never spare capacity.
+pub fn zeroize_bytes(mut dst []u8) {
+	memory.zeroize_bytes(mut dst)
 }
 
 // validate_algorithm enforces id != .unset and rejects legacy broken algorithms under .standard_approved_only.
@@ -1188,10 +1219,10 @@ pub fn (mut k Key) destroy() {
 	}
 	k.initialized = false
 	k.st = .destroyed
-	if k.material.len > 0 {
-		memory.zeroize_bytes(mut k.material)
-	}
 	if k.material.cap > 0 {
+		// material is exclusively owned and is never resized or sliced.
+		unsafe { k.material.len = k.material.cap }
+		memory.zeroize_bytes(mut k.material)
 		unsafe { k.material.free() }
 	}
 	k.material = []u8{}
@@ -1443,6 +1474,13 @@ pub fn (p SignatureProvider) algorithm() AlgorithmId {
 	return p.ref.algorithm
 }
 
+fn (p SignatureProvider) invoke_sign(secret_key []u8, message []u8, mut dst []u8) !int {
+	return p.ref.sign_fn(p.ref.self, secret_key, message, mut dst) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider sign failed')
+	}
+}
+
 // sign_into validates key state (.active), usage (.sign_verify), and algorithm, staging signature atomically into dst.
 pub fn (p SignatureProvider) sign_into(key &Key, message []u8, mut dst []u8) !int {
 	if !p.is_valid() {
@@ -1460,19 +1498,27 @@ pub fn (p SignatureProvider) sign_into(key &Key, message []u8, mut dst []u8) !in
 	if key.state() != .active {
 		return errors.new_literal(err_key_state, .conflict, 'signing requires an active key')
 	}
-	if dst.len == 0 {
-		return errors.new_literal(err_buffer_too_small, .invalid_input, 'empty signature destination buffer')
+	_, sig_bytes, _ := slh_dsa_sha2_sizes(p.ref.algorithm)
+	if dst.len == 0 || dst.len < sig_bytes {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'signature destination buffer too small')
 	}
-	mut scratch := []u8{len: dst.len, cap: dst.len}
+	staging_len := if sig_bytes > 0 { sig_bytes } else { dst.len }
+	mut scratch := []u8{len: staging_len, cap: staging_len}
 	defer {
 		memory.zeroize_bytes(mut scratch)
 		unsafe { scratch.free() }
 	}
-	n := p.ref.sign_fn(p.ref.self, key.material, message, mut scratch) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider sign failed')
+	n := if sig_bytes > 0 {
+		mut view := unsafe { scratch[..] }
+		written := p.invoke_sign(key.material, message, mut view)!
+		if view.data != scratch.data || view.len != scratch.len || view.cap != scratch.cap {
+			return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider changed output buffer')
+		}
+		written
+	} else {
+		p.invoke_sign(key.material, message, mut scratch)!
 	}
-	if n <= 0 || n > dst.len {
+	if n <= 0 || n > staging_len || (sig_bytes > 0 && n != sig_bytes) {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'signature provider returned invalid length')
 	}
 	for i := 0; i < n; i++ {
@@ -1488,6 +1534,10 @@ pub fn (p SignatureProvider) verify(public_key []u8, message []u8, signature []u
 	}
 	if public_key.len == 0 || signature.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'empty public key or signature')
+	}
+	pk_bytes, sig_bytes, _ := slh_dsa_sha2_sizes(p.ref.algorithm)
+	if sig_bytes > 0 && (public_key.len != pk_bytes || signature.len != sig_bytes) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid slh-dsa public key or signature length')
 	}
 	ok := p.ref.verify_fn(p.ref.self, public_key, message, signature) or {
 		errors.destroy_error(err)
@@ -1808,6 +1858,8 @@ fn (mut c Sha256Ctx) finish_arr(mut out [32]VolatileU8) {
 	}
 }
 
+// Keep this wipe separately auditable in the optimized native code.
+@[noinline]
 fn (mut c Sha256Ctx) zeroize() {
 	for i := 0; i < 8; i++ {
 		c.state[i].v = 0

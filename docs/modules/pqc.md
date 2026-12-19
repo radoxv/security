@@ -9,7 +9,7 @@
 ## Responsibility
 
 Enforces exact NIST FIPS 203 (`ML-KEM`), FIPS 204 (`ML-DSA`), and FIPS 205
-(`SLH-DSA`) parameter sizes, bounded standard key container encoding/parsing
+(`SLH-DSA`) parameter sizes, bounded internal public-key container encoding/parsing
 with algorithm allowlists, anti-downgrade standardized hybrid suite negotiation,
 provider capability discovery, and audited external `KemProviderRef` /
 `PqcSignatureProviderRef` adapters with KAT self-test hooks.
@@ -44,3 +44,25 @@ provider capability discovery, and audited external `KemProviderRef` /
 
 - Zero custom lattice or hash-based PQC implementations in this repository; actual cryptographic math comes from audited providers (e.g. liboqs/OpenSSL 3.5+ via adapter).
 - `ProviderCapabilities.is_certified_by_library()` always returns `false`; external FIPS validation must be verified independently.
+- `sign_into` and `verify` require the same exact FIPS signature length. A
+  signing callback that reports any other length returns `120205` and leaves
+  the entire caller buffer unchanged. A callback error is mapped to `120207`.
+
+## Internal public-key storage: PQCK v1
+
+The frozen `PQCK` v1 container stores public keys at rest inside the library's
+consumers. It is not a wire protocol, an authenticated container, a private-key
+format, or an ASN.1/DER codec (including SPKI).
+
+| Byte offset | Field |
+| --- | --- |
+| 0–3 | ASCII `PQCK` |
+| 4–5 | Version `1` (`u16`, big-endian) |
+| 6–7 | Stable algorithm code (`u16`, big-endian) |
+| 8–11 | Public-key byte length (`u32`, big-endian) |
+| 12 onward | Raw public-key bytes; exactly the declared FIPS size, with no trailing bytes |
+
+Codes `1–3` are ML-KEM-512/768/1024; `4–6` are ML-DSA-44/65/87; `7–10` are
+SLH-DSA-SHA2-128s/128f/192s/256s, in that order. The parser rejects unknown
+versions or codes, requires an explicit algorithm allowlist and byte budget,
+and does not establish the authenticity of the key.

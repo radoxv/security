@@ -47,14 +47,19 @@ fn test_law_key_container_roundtrip_and_tamper_oracle() {
 	algs := [
 		PqcAlgorithm.ml_kem_512,
 		.ml_kem_768,
+		.ml_kem_1024,
 		.ml_dsa_44,
 		.ml_dsa_65,
+		.ml_dsa_87,
 		.slh_dsa_sha2_128s,
+		.slh_dsa_sha2_128f,
+		.slh_dsa_sha2_192s,
+		.slh_dsa_sha2_256s,
 	]
 	defer {
 		unsafe { algs.free() }
 	}
-	for alg in algs {
+	for code_idx, alg in algs {
 		p := params_for(alg)!
 		mut pk := []u8{len: p.public_key_bytes}
 		for i := 0; i < pk.len; i++ {
@@ -63,6 +68,11 @@ fn test_law_key_container_roundtrip_and_tamper_oracle() {
 		mut buf := []u8{len: key_container_header_bytes + p.public_key_bytes}
 		n := encode_key_container_into(alg, pk, mut buf)!
 		assert n == buf.len
+		header := [u8(`P`), `Q`, `C`, `K`, 0, 1, 0, u8(code_idx + 1), 0, 0, u8(pk.len >> 8),
+			u8(pk.len)]!
+		for j, b in header {
+			assert buf[j] == b
+		}
 
 		mut parsed := parse_key_container(buf, algs, 8192)!
 		assert parsed.algorithm() == alg

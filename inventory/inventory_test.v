@@ -137,6 +137,100 @@ fn test_scan_project_and_cbom_export() {
 	assert amb_inv.unknown_count() == 1
 }
 
+fn test_modern_crypto_imports_keep_unresolved_suites_and_modes_unknown() ! {
+	inputs := [
+		inspect.SourceInput{
+			path:    'modern.v'
+			content: 'module modern
+import x.crypto.chacha20poly1305 as aead
+import x.crypto.curve25519
+import crypto.x25519
+import x.crypto.mldsa
+import x.crypto.slhdsa
+import x.crypto.hpke
+import crypto.sha3
+import vpqc.hybrid.hpke
+import vpqc.kem
+import crypto.aes
+import crypto.x509
+import vpqc_tools
+'
+		},
+	]
+	defer {
+		unsafe { inputs.free() }
+	}
+	mut project := inspect.parse_project(sample_pin(), inputs, sample_source_limits())!
+	defer {
+		project.destroy()
+	}
+	limits := InventoryLimits{
+		max_assets:     3
+		max_unknowns:   8
+		max_json_bytes: 16384
+	}
+	mut inv := scan_project(&project, limits)!
+	defer {
+		inv.destroy()
+	}
+	assert !inv.is_exhaustive_scan()
+	assert inv.asset_count() == 3
+	chacha := inv.asset_at(0)!
+	assert chacha.symbol == 'x.crypto.chacha20poly1305'
+	assert chacha.algorithm == .chacha20_poly1305
+	assert chacha.role == .aead
+	assert chacha.source_evidence == 'import'
+	agreement := ['x.crypto.curve25519', 'crypto.x25519']!
+	for i, path in agreement {
+		asset := inv.asset_at(i + 1)!
+		assert asset.symbol == path
+		assert asset.algorithm == .x25519
+		assert asset.role == .key_agreement
+		assert asset.quantum_status == .quantum_vulnerable
+	}
+	unresolved := [
+		'x.crypto.mldsa',
+		'x.crypto.slhdsa',
+		'x.crypto.hpke',
+		'crypto.sha3',
+		'vpqc.hybrid.hpke',
+		'vpqc.kem',
+		'crypto.aes',
+		'crypto.x509',
+	]!
+	reason_fragments := ['parameter set', 'parameter set', 'HPKE suite', 'SHA-3 or SHAKE',
+		'vpqc construction', 'vpqc construction', 'AES mode and key size', 'trust chain']!
+	assert inv.unknown_count() == unresolved.len
+	for i, path in unresolved {
+		asset := inv.unknown_at(i)!
+		assert asset.symbol == path
+		assert asset.line == i + 5
+		assert asset.reason.contains(reason_fragments[i])
+	}
+	cbom := inv.export_cbom_json(limits)!
+	defer {
+		unsafe { cbom.free() }
+	}
+	check_cbom_json(cbom)!
+	assert cbom.contains('"algorithm":"x25519"')
+	assert cbom.contains('"role":"key_agreement"')
+	assert !cbom.contains('"bomFormat"')
+	for years in [9, 10]! {
+		mut plan := inv.build_migration_plan(RetentionPolicy{
+			data_retention_years:       years
+			harvest_risk_horizon_years: 10
+		})!
+		assert plan.item_count() == 2
+		for i in 0 .. plan.item_count() {
+			item := plan.item_at(i)!
+			assert item.current_alg == .x25519
+			assert item.target_pqc == .ml_kem_768
+			assert item.readiness == if years == 10 { .ready } else { .not_needed }
+		}
+		plan.destroy()
+	}
+}
+
 fn test_inventory_fail_closed_limits_and_uninit() {
 	uninit := inspect.Project{}
 	limits := InventoryLimits{

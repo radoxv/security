@@ -4,7 +4,15 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
-
+- **PQC and inventory:** support all four declared SLH-DSA parameter sets in
+  `Key`, reject noncanonical provider signature lengths without changing
+  `dst`, freeze `PQCK` v1 for internal public-key storage, and distinguish new
+  crypto import evidence from unresolved suites and formats in `cbom-v1`.
+  Rescans of unchanged source can report new assets or changed unknown reasons;
+  the `cbom-v1` JSON structure is unchanged.
+- **Zeroization:** share the length-bounded wipe with identity, wipe the entire
+  capacity of exclusively owned key and secret byte buffers before release,
+  and gate volatile writes in generated C and optimized native code.
 
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).

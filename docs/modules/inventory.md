@@ -11,7 +11,7 @@
 Discovers cryptographic primitive usage across `inspect.Project` artifacts,
 classifies quantum-safety and legacy risk, evaluates PQC migration readiness
 against explicit data-retention / harvest-now-decrypt-later horizons, and
-exports strict `codec.json`-validated CBOM JSON documents with explicit
+exports internal `cbom-v1` JSON documents (not CycloneDX) with explicit
 `UnknownAsset` disclosure.
 
 ## Stable Error Codes
@@ -37,5 +37,15 @@ exports strict `codec.json`-validated CBOM JSON documents with explicit
 ## Invariants & Boundaries
 
 - Static discovery over `inspect.Project` never claims exhaustive detection (`is_exhaustive_scan() == false`); dynamic FFI loads and unrecognized `crypto.*` references are emitted as explicit `UnknownAsset` records and serialized in the CBOM JSON.
+- Imports of `x.crypto.chacha20poly1305`, `x.crypto.curve25519`, and `crypto.x25519`
+  identify concrete AEAD or key-agreement primitives, not calls proven to execute.
+  `x.crypto.mldsa`, `x.crypto.slhdsa`, `x.crypto.hpke`, `crypto.sha3`, `vpqc.*`,
+  `crypto.aes`, and `crypto.x509` produce `UnknownAsset` records with reasons:
+  an import alone does not establish a variant, suite, mode, or certificate chain.
+- `cbom-v1` fixes the JSON structure, not the set of classification values or
+  unknown reason strings. Comparing a stored scan with a new scan can show
+  additions or remove/add pairs despite unchanged source. The migration plan
+  suggests ML-KEM-768 as a candidate for X25519; it does not imply a drop-in
+  protocol replacement or endorse a hybrid construction.
 - Every CBOM JSON document is validated with `codec.json.parse(..., .reject)` before returning.
 - `diff_inventories` performs a deterministic `O(N log N)` sort-merge over local sorted `[]int` index arrays without mutating either input `CryptoInventory`. Canonical keys include all fields — specifically `source_evidence` for `CryptoAsset` and `reason` for `UnknownAsset` — so records at the same path/line with different provenance remain distinct. Duplicate records follow exact multiset multiplicity, and path/line moves or symbol renames are represented explicitly as canonical `(removed, added)` pairs (`infers_rename_identity() == false`) rather than speculative rename heuristics.

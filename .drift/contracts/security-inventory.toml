@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "security-inventory"
-intent = "Verify security.inventory: static cryptographic asset discovery over inspect.Project, explicit UnknownAsset preservation (is_exhaustive_scan == false), retention-horizon PQC MigrationPlan, codec.json-validated CBOM JSON export, and deterministic multiset diff_inventories over full canonical keys."
+intent = "Verify security.inventory: non-exhaustive static cryptographic discovery over inspect.Project, exact import evidence versus explicit family/suite unknowns, retention-horizon PQC MigrationPlan, internal cbom-v1 JSON (not CycloneDX), and deterministic multiset diffs."
 
 [use]
 profile = "security-api@1"
@@ -124,6 +124,17 @@ when.operation = "inv_diff_uninitialized"
 then.ok = false
 then.error_code = "120302"
 then.category = "invalid_input"
+then.bool_output = false
+
+[cases.scan-modern-crypto-imports-without-inferring-parameters]
+at = ["unit"]
+writes = []
+when.operation = "inv_scan_modern_crypto_imports"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 7
+then.text_output = "crypto.aes,crypto.x509"
 then.bool_output = false
 
 [approval]

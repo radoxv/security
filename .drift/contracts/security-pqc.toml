@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "security-pqc"
-intent = "Verify security.pqc: exact NIST FIPS 203/204/205 parameter tables, bounded KeyContainer round-trip and allowlist/size rejection, anti-downgrade HybridPolicy negotiation, honest ProviderCapabilities disclosure, and audited KemProviderRef/PqcSignatureProviderRef size enforcement."
+intent = "Verify security.pqc: exact NIST FIPS 203/204/205 parameter tables, frozen internal PQCK v1 public-key storage, allowlist/size rejection, anti-downgrade HybridPolicy negotiation, and exact, error-atomic provider signature sizes."
 
 [use]
 profile = "security-api@1"
@@ -98,6 +98,23 @@ then.ok = true
 then.error_code = ""
 then.bool_output = true
 then.bool_secondary = false
+
+[cases.slh-dsa-signing-rejects-short-provider-output-atomically]
+at = ["unit"]
+writes = []
+when.operation = "pqc_slh_dsa_short_sign"
+then.ok = false
+then.error_code = "120205"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.pqck-v1-slh-dsa-128f-header-is-stable]
+at = ["unit"]
+writes = []
+when.operation = "pqc_key_container_v1_header"
+then.ok = true
+then.error_code = ""
+then.hex_output = "5051434b0001000800000020"
 
 [approval]
 behavior_ref = "dr2b:c5b9bf7015ee"

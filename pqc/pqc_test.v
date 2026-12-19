@@ -119,6 +119,180 @@ fn test_params_for_nist_tables() {
 	}
 }
 
+struct SlhDsaSignatureCase {
+	alg       PqcAlgorithm
+	id        primitives.AlgorithmId
+	name      string
+	pk_bytes  int
+	sk_bytes  int
+	sig_bytes int
+}
+
+struct SlhDsaSignStub {
+	c SlhDsaSignatureCase
+mut:
+	reported int
+	calls    int
+	fail     bool
+	shrink   bool
+}
+
+fn slh_dsa_sign_stub(self voidptr, alg PqcAlgorithm, sk []u8, message []u8, mut dst []u8) !int {
+	mut stub := unsafe { &SlhDsaSignStub(self) }
+	assert alg == stub.c.alg
+	assert sk.len == stub.c.sk_bytes
+	assert sk[0] == 0x5a
+	assert dst.len == stub.c.sig_bytes
+	stub.calls++
+	_ = fake_sig_sign(self, alg, sk, message, mut dst)!
+	if stub.fail {
+		return error('injected sign failure')
+	}
+	if stub.shrink {
+		_ = dst.pop_left()
+	}
+	return stub.reported
+}
+
+fn check_slh_dsa_signature(c SlhDsaSignatureCase) ! {
+	assert pqc_to_algorithm_id(c.alg) == c.id
+	assert primitives.algorithm_name(c.id) == c.name
+	assert primitives.is_pqc(c.id)
+	assert primitives.is_signature_algorithm(c.id)
+	cfg := primitives.KeyConfig{
+		key_id:      'slh-dsa-test'
+		algorithm:   c.id
+		usage:       .sign_verify
+		policy_mode: .standard_approved_only
+	}
+	supported := [c.alg]
+	sk := []u8{len: c.sk_bytes + 1, init: u8(0x5a)}
+	pk := []u8{len: c.pk_bytes + 1}
+	mut dst := []u8{len: c.sig_bytes + 1, init: u8(0xa5)}
+	mut short_dst := []u8{len: c.sig_bytes - 1, init: u8(0xa5)}
+	message := [u8(0x42)]
+	bad_lengths := [c.sk_bytes - 1, c.sk_bytes + 1]!
+	reported_sizes := [-1, 0, c.sig_bytes - 1, c.sig_bytes + 1]!
+	defer {
+		unsafe {
+			supported.free()
+			sk.free()
+			pk.free()
+			dst.free()
+			short_dst.free()
+			message.free()
+		}
+	}
+	mut stub := &SlhDsaSignStub{
+		c:        c
+		reported: c.sig_bytes
+	}
+	defer {
+		unsafe { free(stub) }
+	}
+	provider := open_pqc_signature_provider(PqcSignatureProviderRef{
+		self:         voidptr(stub)
+		capabilities: ProviderCapabilities{
+			provider_name:    'slh-dsa-test'
+			provider_version: '1'
+			supported:        supported
+		}
+		sign_fn:      slh_dsa_sign_stub
+		verify_fn:    fake_sig_verify
+		self_test_fn: fake_sig_self_test
+	})!
+	for size in bad_lengths {
+		if mut invalid_key := primitives.new_key(cfg, sk[..size]) {
+			invalid_key.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == primitives.err_invalid_input
+			errors.destroy_error(err)
+		}
+	}
+	mut key := primitives.new_key(cfg, sk[..c.sk_bytes])!
+	defer {
+		key.destroy()
+	}
+	if _ := provider.sign_into(c.alg, &key, message, mut short_dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	assert stub.calls == 0
+	for b in short_dst {
+		assert b == 0xa5
+	}
+	for i, written in reported_sizes {
+		stub.reported = written
+		if _ := provider.sign_into(c.alg, &key, message, mut dst) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_size_mismatch
+			errors.destroy_error(err)
+		}
+		assert stub.calls == i + 1
+		for b in dst {
+			assert b == 0xa5
+		}
+	}
+	stub.fail = true
+	stub.reported = c.sig_bytes
+	if _ := provider.sign_into(c.alg, &key, message, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_unavailable
+		errors.destroy_error(err)
+	}
+	assert stub.calls == reported_sizes.len + 1
+	for b in dst {
+		assert b == 0xa5
+	}
+	stub.fail = false
+	stub.shrink = true
+	if _ := provider.sign_into(c.alg, &key, message, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_size_mismatch
+		errors.destroy_error(err)
+	}
+	assert dst.all(it == 0xa5)
+	stub.shrink = false
+	n := provider.sign_into(c.alg, &key, message, mut dst)!
+	assert n == c.sig_bytes
+	assert dst[n] == 0xa5
+	provider.verify(c.alg, pk[..c.pk_bytes], message, dst[..n])!
+	for wrong_size in [n - 1, n + 1]! {
+		if _ := provider.verify(c.alg, pk[..c.pk_bytes], message, dst[..wrong_size]) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_size_mismatch
+			errors.destroy_error(err)
+		}
+	}
+	for wrong_size in [c.pk_bytes - 1, c.pk_bytes + 1]! {
+		if _ := provider.verify(c.alg, pk[..wrong_size], message, dst[..n]) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_size_mismatch
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_all_declared_slh_dsa_sets_sign_and_verify_exact_sizes() ! {
+	cases := [
+		SlhDsaSignatureCase{.slh_dsa_sha2_128s, .slh_dsa_sha2_128s, 'slh-dsa-sha2-128s', 32, 64, 7856},
+		SlhDsaSignatureCase{.slh_dsa_sha2_128f, .slh_dsa_sha2_128f, 'slh-dsa-sha2-128f', 32, 64, 17088},
+		SlhDsaSignatureCase{.slh_dsa_sha2_192s, .slh_dsa_sha2_192s, 'slh-dsa-sha2-192s', 48, 96, 16224},
+		SlhDsaSignatureCase{.slh_dsa_sha2_256s, .slh_dsa_sha2_256s, 'slh-dsa-sha2-256s', 64, 128, 29792},
+	]!
+	for c in cases {
+		check_slh_dsa_signature(c)!
+	}
+}
+
 fn test_key_container_roundtrip_and_rejections() {
 	p := params_for(.ml_kem_768)!
 	mut pk := []u8{len: p.public_key_bytes, init: u8(0x42)}

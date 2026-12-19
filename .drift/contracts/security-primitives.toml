@@ -122,6 +122,22 @@ then.ok = false
 then.error_code = "120104"
 then.category = "unsupported"
 
+[cases.zeroize-bytes-does-not-write-outside-borrowed-view]
+at = ["unit"]
+writes = []
+when.operation = "prim_zeroize_borrowed_view"
+then.ok = true
+then.error_code = ""
+then.hex_output = "a50000a5"
+
+[cases.generic-signature-provider-rejects-short-slh-dsa-signature]
+at = ["unit"]
+writes = []
+when.operation = "prim_sig_provider_reject_short_slh_dsa"
+then.ok = false
+then.error_code = "120103"
+then.category = "invalid_input"
+
 [approval]
 behavior_ref = "dr2b:3cd96361f94a"
 assurance_ref = "dr2a:23a537cb8c83"
