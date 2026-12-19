@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["identity/*.v"]
+code = ["identity/*.v", "primitives/primitives.v"]
 
 [cases.hs256-sign-verify-and-identity-mapping]
 at = ["unit"]

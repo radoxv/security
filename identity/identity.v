@@ -573,24 +573,6 @@ pub fn peek_header(token string, max_bytes int) !TokenHeader {
 	}
 }
 
-struct IdentityVolatileByte {
-mut:
-	volatile value u8
-}
-
-@[noinline]
-fn zeroize_bytes_volatile(mut dst []u8) {
-	if dst.len == 0 {
-		return
-	}
-	mut p := unsafe { &IdentityVolatileByte(dst.data) }
-	for i := 0; i < dst.len; i++ {
-		unsafe {
-			p[i].value = 0
-		}
-	}
-}
-
 fn capped_json_buf_len(base_len int, raw_bytes u64, max_bytes int) int {
 	limit_u64 := u64(max_bytes)
 	if raw_bytes >= limit_u64 {
@@ -718,7 +700,7 @@ pub fn sign_hs256_token(claims ClaimsInput, hmac_key &primitives.Key, max_bytes 
 
 	mut mac := []u8{len: primitives.sha256_bytes, cap: primitives.sha256_bytes}
 	defer {
-		zeroize_bytes_volatile(mut mac)
+		primitives.zeroize_bytes(mut mac)
 		unsafe { mac.free() }
 	}
 	primitives.hmac_sha256_with_key_into(hmac_key, signing_input, true, mut mac)!
@@ -1006,7 +988,7 @@ pub fn (v &TokenVerifier) verify_hs256(token string, expected_issuer string, hma
 	}
 	mut expected_mac := []u8{len: primitives.sha256_bytes, cap: primitives.sha256_bytes}
 	defer {
-		zeroize_bytes_volatile(mut expected_mac)
+		primitives.zeroize_bytes(mut expected_mac)
 		unsafe { expected_mac.free() }
 	}
 	primitives.hmac_sha256_with_key_into(hmac_key, signing_input, false, mut expected_mac) or {
@@ -1210,7 +1192,7 @@ pub fn (mut s SessionStore) create(claims &Claims, ttl_sec i64) !string {
 	}
 	mut raw := []u8{len: 16, cap: 16}
 	defer {
-		zeroize_bytes_volatile(mut raw)
+		primitives.zeroize_bytes(mut raw)
 		unsafe { raw.free() }
 	}
 	s.cfg.entropy.fill_into(mut raw)!

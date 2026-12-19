@@ -40,4 +40,7 @@ supporting rotation, explicit rollback policy, and pluggable external
 ## Invariants & Boundaries
 
 - `SecretBytes.str()` never exposes secret bytes.
-- Best-effort zeroization (`memory.zeroize_bytes`) clears owned buffers on `destroy()` and `revoke_all_versions()`, but cannot erase OS swap pages, compiler register spills, or copies retained by callbacks outside `expose()`.
+- Best-effort zeroization (`memory.zeroize_bytes`) clears the full capacity of
+  exclusively owned secret byte buffers before eviction, revocation, or
+  destruction, even when the logical length is zero. It cannot erase OS swap,
+  register spills, or copies retained by callbacks outside `expose()`.

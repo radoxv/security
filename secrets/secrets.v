@@ -51,6 +51,15 @@ fn clone_bytes_noslices(src []u8) []u8 {
 	return out
 }
 
+// Only for exclusively owned secret byte buffers that are about to be released.
+fn wipe_and_free_secret_buffer(mut buf []u8) {
+	if buf.cap > 0 {
+		unsafe { buf.len = buf.cap }
+		memory.zeroize_bytes(mut buf)
+		unsafe { buf.free() }
+	}
+}
+
 fn clone_str(s string) string {
 	return if s == '' { '' } else { s.clone() }
 }
@@ -110,22 +119,17 @@ pub fn (s &SecretBytes) expose(cb SecretExposeFn, user_data voidptr) ! {
 	cb(s.data, user_data)!
 }
 
-// destroy overwrites secret bytes with memory.zeroize_bytes (best-effort) and frees storage idempotently.
+// destroy wipes the owned secret allocation best-effort and frees it idempotently.
 pub fn (mut s SecretBytes) destroy() {
 	if !s.initialized {
 		return
 	}
 	s.initialized = false
-	if s.data.len > 0 {
-		memory.zeroize_bytes(mut s.data)
-	}
-	if s.data.cap > 0 {
-		unsafe { s.data.free() }
-	}
+	wipe_and_free_secret_buffer(mut s.data)
 	s.data = []u8{}
 }
 
-// VaultFetchFn retrieves a tenant-scoped secret version (0 = active) into dst, returning (version, written_len).
+// VaultFetchFn retrieves a version (0 = active) into dst without resizing it, returning (version, written_len).
 pub type VaultFetchFn = fn (self voidptr, tenant_id string, name string, version u64, mut dst []u8) !(u64, int)
 
 // VaultStoreFn atomically stores a new version for (tenant_id, name), verifying expected_active_version (0 for create).
@@ -385,19 +389,16 @@ pub fn (mut s SecretStore) get(actor security.Principal, name string) !SecretByt
 		mut buf := []u8{len: s.max_secret_bytes, cap: s.max_secret_bytes}
 		unsafe { buf.flags.set(.noslices) }
 		defer {
-			if buf.len > 0 {
-				memory.zeroize_bytes(mut buf)
-			}
-			if buf.cap > 0 {
-				unsafe { buf.free() }
-			}
+			wipe_and_free_secret_buffer(mut buf)
 		}
+		mut view := unsafe { buf[..] }
 		_, written := s.provider.fetch_fn(s.provider.self, s.allowed_tenant, name, 0, mut
-			buf) or {
+			view) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider fetch failed')
 		}
-		if written <= 0 || written > s.max_secret_bytes {
+		if written <= 0 || written > buf.len || view.data != buf.data || view.len != buf.len
+			|| view.cap != buf.cap {
 			return errors.new_literal(err_provider_failed, .unavailable, 'vault provider returned invalid length')
 		}
 		return new_secret_bytes(buf[..written], s.max_secret_bytes)
@@ -447,12 +448,7 @@ pub fn (mut s SecretStore) rotate(actor security.Principal, name string, new_val
 		}
 	}
 	if s.entries[idx].versions.len >= s.max_versions_per_secret {
-		if s.entries[idx].versions[0].bytes.len > 0 {
-			memory.zeroize_bytes(mut s.entries[idx].versions[0].bytes)
-		}
-		if s.entries[idx].versions[0].bytes.cap > 0 {
-			unsafe { s.entries[idx].versions[0].bytes.free() }
-		}
+		wipe_and_free_secret_buffer(mut s.entries[idx].versions[0].bytes)
 		for j := 1; j < s.entries[idx].versions.len; j++ {
 			s.entries[idx].versions[j - 1] = s.entries[idx].versions[j]
 		}
@@ -539,12 +535,7 @@ pub fn (mut s SecretStore) revoke_all_versions(actor security.Principal, name st
 		unsafe { s.entries[idx].name.free() }
 	}
 	for j := 0; j < s.entries[idx].versions.len; j++ {
-		if s.entries[idx].versions[j].bytes.len > 0 {
-			memory.zeroize_bytes(mut s.entries[idx].versions[j].bytes)
-		}
-		if s.entries[idx].versions[j].bytes.cap > 0 {
-			unsafe { s.entries[idx].versions[j].bytes.free() }
-		}
+		wipe_and_free_secret_buffer(mut s.entries[idx].versions[j].bytes)
 	}
 	if s.entries[idx].versions.cap > 0 {
 		unsafe { s.entries[idx].versions.free() }
@@ -593,12 +584,7 @@ pub fn (mut s SecretStore) destroy() {
 			unsafe { s.entries[i].name.free() }
 		}
 		for j := 0; j < s.entries[i].versions.len; j++ {
-			if s.entries[i].versions[j].bytes.len > 0 {
-				memory.zeroize_bytes(mut s.entries[i].versions[j].bytes)
-			}
-			if s.entries[i].versions[j].bytes.cap > 0 {
-				unsafe { s.entries[i].versions[j].bytes.free() }
-			}
+			wipe_and_free_secret_buffer(mut s.entries[i].versions[j].bytes)
 		}
 		if s.entries[i].versions.cap > 0 {
 			unsafe { s.entries[i].versions.free() }

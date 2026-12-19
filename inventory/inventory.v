@@ -27,6 +27,7 @@ pub enum CryptoRole {
 	kem
 	rng
 	unknown
+	key_agreement
 }
 
 // QuantumStatus classifies an asset's quantum-resistance posture.
@@ -212,34 +213,56 @@ fn clone_str(s string) string {
 	return if s == '' { '' } else { s.clone() }
 }
 
-fn classify_crypto_import(mp string) (bool, bool, primitives.AlgorithmId, CryptoRole, QuantumStatus) {
+fn classify_crypto_import(mp string) (bool, string, primitives.AlgorithmId, CryptoRole, QuantumStatus) {
 	match mp {
 		'crypto.md5' {
-			return true, false, .legacy_md5, .hash, .legacy_broken
+			return true, '', .legacy_md5, .hash, .legacy_broken
 		}
 		'crypto.sha1' {
-			return true, false, .legacy_sha1, .hash, .legacy_broken
+			return true, '', .legacy_sha1, .hash, .legacy_broken
 		}
 		'crypto.rc4' {
-			return true, false, .legacy_rc4, .unknown, .legacy_broken
+			return true, '', .legacy_rc4, .unknown, .legacy_broken
 		}
 		'crypto.sha256' {
-			return true, false, .sha256, .hash, .quantum_safe
+			return true, '', .sha256, .hash, .quantum_safe
 		}
 		'crypto.sha512' {
-			return true, false, .sha512, .hash, .quantum_safe
+			return true, '', .sha512, .hash, .quantum_safe
 		}
 		'crypto.ed25519' {
-			return true, false, .ed25519, .signature, .quantum_vulnerable
+			return true, '', .ed25519, .signature, .quantum_vulnerable
+		}
+		'x.crypto.chacha20poly1305' {
+			return true, '', .chacha20_poly1305, .aead, .quantum_safe
+		}
+		'x.crypto.curve25519', 'crypto.x25519' {
+			return true, '', .x25519, .key_agreement, .quantum_vulnerable
+		}
+		'x.crypto.mldsa', 'x.crypto.slhdsa' {
+			return false, 'PQC signature parameter set not established by import', .unset, .unknown, .unknown
+		}
+		'x.crypto.hpke' {
+			return false, 'HPKE suite not established by import', .unset, .unknown, .unknown
+		}
+		'crypto.sha3' {
+			return false, 'SHA-3 or SHAKE variant not established by import', .unset, .unknown, .unknown
+		}
+		'crypto.aes' {
+			return false, 'AES mode and key size not established by import', .unset, .unknown, .unknown
+		}
+		'crypto.x509' {
+			return false, 'X.509 algorithms and trust chain not established by import', .unset, .unknown, .unknown
 		}
 		else {}
 	}
-	// Family-only imports (e.g. crypto.aes, crypto.ecdsa, crypto.hmac, crypto.hkdf, crypto.rand)
-	// cannot prove exact mode, key size, or curve statically; report as explicit UnknownAsset.
-	if mp.starts_with('crypto.') {
-		return false, true, .unset, .unknown, .unknown
+	if mp == 'vpqc' || mp.starts_with('vpqc.') {
+		return false, 'vpqc construction and parameters not established by import', .unset, .unknown, .unknown
 	}
-	return false, false, .unset, .unset, .unset
+	if mp.starts_with('crypto.') || mp.starts_with('x.crypto.') {
+		return false, 'unrecognized crypto import', .unset, .unknown, .unknown
+	}
+	return false, '', .unset, .unset, .unset
 }
 
 fn classify_crypto_symbol(sym string) (bool, primitives.AlgorithmId, CryptoRole, QuantumStatus) {
@@ -338,7 +361,7 @@ pub fn scan_project(proj &inspect.Project, limits InventoryLimits) !CryptoInvent
 	for fi := 0; fi < fc; fi++ {
 		f := proj.file_at(fi)!
 		for imp in f.imports {
-			is_known, is_unknown, alg, role, qstatus := classify_crypto_import(imp.module_path)
+			is_known, unknown_reason, alg, role, qstatus := classify_crypto_import(imp.module_path)
 			if is_known {
 				if assets.len >= limits.max_assets {
 					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'crypto asset limit exceeded')
@@ -352,7 +375,7 @@ pub fn scan_project(proj &inspect.Project, limits InventoryLimits) !CryptoInvent
 					quantum_status:  qstatus
 					source_evidence: clone_str('import')
 				}
-			} else if is_unknown {
+			} else if unknown_reason != '' {
 				if unknowns.len >= limits.max_unknowns {
 					return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'unknown crypto asset limit exceeded')
 				}
@@ -360,7 +383,7 @@ pub fn scan_project(proj &inspect.Project, limits InventoryLimits) !CryptoInvent
 					path:   clone_str(f.path)
 					line:   imp.span.line
 					symbol: clone_str(imp.module_path)
-					reason: clone_str('unrecognized crypto import')
+					reason: clone_str(unknown_reason)
 				}
 			}
 		}
@@ -503,6 +526,10 @@ fn alg_name(a primitives.AlgorithmId) string {
 		.legacy_md5 { 'legacy_md5' }
 		.legacy_sha1 { 'legacy_sha1' }
 		.legacy_rc4 { 'legacy_rc4' }
+		.slh_dsa_sha2_128f { 'slh_dsa_sha2_128f' }
+		.slh_dsa_sha2_192s { 'slh_dsa_sha2_192s' }
+		.slh_dsa_sha2_256s { 'slh_dsa_sha2_256s' }
+		.x25519 { 'x25519' }
 	}
 }
 
@@ -517,6 +544,7 @@ fn role_name(r CryptoRole) string {
 		.kem { 'kem' }
 		.rng { 'rng' }
 		.unknown { 'unknown' }
+		.key_agreement { 'key_agreement' }
 	}
 }
 
@@ -534,7 +562,7 @@ fn quantum_status_name(q QuantumStatus) string {
 fn recommended_pqc_target(role CryptoRole) pqc.PqcAlgorithm {
 	return match role {
 		.signature { .ml_dsa_65 }
-		.kem { .ml_kem_768 }
+		.kem, .key_agreement { .ml_kem_768 }
 		else { .unset }
 	}
 }
@@ -626,7 +654,7 @@ fn map_json_error(err IError) IError {
 	return errors.new_literal(err_json_invalid, .corrupt, 'cbom json encoding failed')
 }
 
-// export_cbom_json exports a canonical codec.json-validated CBOM JSON string (caller frees under -gc none).
+// export_cbom_json exports internal cbom-v1 JSON, not CycloneDX (caller frees under -gc none).
 pub fn (inv &CryptoInventory) export_cbom_json(limits InventoryLimits) !string {
 	if !inv.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized crypto inventory')

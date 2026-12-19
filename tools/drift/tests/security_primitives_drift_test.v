@@ -106,6 +106,43 @@ fn run_primitives_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	observed_writes := []string{}
 
 	match op {
+		'prim_sig_provider_reject_short_slh_dsa' {
+			p := primitives.open_signature_provider(primitives.SignatureProviderRef{
+				name:         'mock-slh-dsa'
+				algorithm:    .slh_dsa_sha2_128f
+				verify_fn:    fn (_ voidptr, _ []u8, _ []u8, _ []u8) !bool {
+					return true
+				}
+				self_test_fn: drift_aead_self_test
+			})!
+			pk := []u8{len: 32}
+			sig := [u8(0x5a)]
+			defer {
+				unsafe {
+					pk.free()
+					sig.free()
+				}
+			}
+			if _ := p.verify(pk, []u8{}, sig) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'prim_zeroize_borrowed_view' {
+			mut buf := [u8(0xa5), 0xa5, 0xa5, 0xa5]
+			defer {
+				unsafe { buf.free() }
+			}
+			mut view := unsafe { buf[1..3] }
+			// Also model a borrowed header with spare backed capacity.
+			unsafe { view.cap = buf.cap - 1 }
+			primitives.zeroize_bytes(mut view)
+			hex_out = buf.hex()
+		}
 		'prim_builtin_kat' {
 			primitives.run_builtin_kat()!
 			bool_out = primitives.is_fips_validated_module()
@@ -468,6 +505,8 @@ fn test_security_primitives_contract() ! {
 		'sha512-into-undersized-buffer-atomic',
 		'aead-auth-failure-keeps-dst-untouched',
 		'signature-provider-rejects-non-signature-algorithm',
+		'zeroize-bytes-does-not-write-outside-borrowed-view',
+		'generic-signature-provider-rejects-short-slh-dsa-signature',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'security-primitives'

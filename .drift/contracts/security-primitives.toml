@@ -122,8 +122,24 @@ then.ok = false
 then.error_code = "120104"
 then.category = "unsupported"
 
+[cases.zeroize-bytes-does-not-write-outside-borrowed-view]
+at = ["unit"]
+writes = []
+when.operation = "prim_zeroize_borrowed_view"
+then.ok = true
+then.error_code = ""
+then.hex_output = "a50000a5"
+
+[cases.generic-signature-provider-rejects-short-slh-dsa-signature]
+at = ["unit"]
+writes = []
+when.operation = "prim_sig_provider_reject_short_slh_dsa"
+then.ok = false
+then.error_code = "120103"
+then.category = "invalid_input"
+
 [approval]
-behavior_ref = "dr2b:3cd96361f94a"
+behavior_ref = "dr2b:179ea4f51c81"
 assurance_ref = "dr2a:23a537cb8c83"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T12:09:40Z
+at = 2026-12-19T17:00:55Z

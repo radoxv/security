@@ -48,4 +48,8 @@ Named `primitives` (never `crypto/`) to avoid shadowing `vlib/crypto`.
 ## Invariants & Boundaries
 
 - **No home-made production AEAD or public-key ciphers:** `AeadProviderRef` and `SignatureProviderRef` delegate to audited external providers while enforcing key state, usage, algorithm matching, nonce length, authenticate-before-plaintext, and KAT `self_test()`.
-- `Key.destroy()` zeroizes retained bytes with `memory.zeroize_bytes` on a best-effort basis before freeing.
+- The generic signature provider enforces exact SLH-DSA sizes for the four
+  declared SHA2 parameter sets, using the same table as `security.pqc`.
+- `zeroize_bytes(mut dst)` wipes exactly `dst.len` bytes, including for borrowed
+  slices. `Key.destroy()` wipes the full capacity of its exclusively owned key
+  allocation on a best-effort basis before freeing.

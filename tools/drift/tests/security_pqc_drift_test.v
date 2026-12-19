@@ -30,6 +30,11 @@ fn drift_sig_verify(_ voidptr, _ pqc.PqcAlgorithm, _ []u8, _ []u8, _ []u8) !bool
 	return true
 }
 
+fn drift_sig_write_short(_ voidptr, _ pqc.PqcAlgorithm, _ []u8, _ []u8, mut dst []u8) !int {
+	dst[0] = 0x5a
+	return dst.len - 1
+}
+
 fn run_pqc_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -45,6 +50,58 @@ fn run_pqc_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	observed_writes := []string{}
 
 	match op {
+		'pqc_slh_dsa_short_sign' {
+			supported := [pqc.PqcAlgorithm.slh_dsa_sha2_128f]
+			raw := []u8{len: 64, init: u8(0x5a)}
+			mut dst := []u8{len: 17089, init: u8(0xa5)}
+			defer {
+				unsafe {
+					supported.free()
+					raw.free()
+					dst.free()
+				}
+			}
+			mut key := primitives.new_key(primitives.KeyConfig{
+				key_id:      'slh-dsa-drift'
+				algorithm:   .slh_dsa_sha2_128f
+				usage:       .sign_verify
+				policy_mode: .standard_approved_only
+			}, raw)!
+			defer {
+				key.destroy()
+			}
+			provider := pqc.open_pqc_signature_provider(pqc.PqcSignatureProviderRef{
+				capabilities: pqc.ProviderCapabilities{
+					provider_name:    'mock-slh-dsa'
+					provider_version: '1'
+					supported:        supported
+				}
+				sign_fn:      drift_sig_write_short
+				verify_fn:    drift_sig_verify
+				self_test_fn: drift_sig_self_test
+			})!
+			if _ := provider.sign_into(.slh_dsa_sha2_128f, &key, []u8{}, mut dst) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_out = dst.all(it == 0xa5)
+		}
+		'pqc_key_container_v1_header' {
+			pk := []u8{len: 32}
+			mut buf := []u8{len: 44}
+			defer {
+				unsafe {
+					pk.free()
+					buf.free()
+				}
+			}
+			_ = pqc.encode_key_container_into(.slh_dsa_sha2_128f, pk, mut buf)!
+			hex_out = buf[..12].hex()
+		}
 		'pqc_params_ml_kem_768_and_ml_dsa_65' {
 			pkem := pqc.params_for(.ml_kem_768)!
 			psig := pqc.params_for(.ml_dsa_65)!
@@ -304,6 +361,9 @@ fn run_pqc_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			if err_code != '' {
 				err_code.free()
 			}
+			if hex_out != '' {
+				hex_out.free()
+			}
 			if text_out != '' {
 				text_out.free()
 			}
@@ -328,6 +388,8 @@ fn test_security_pqc_contract() ! {
 		'pqc-signature-provider-rejects-wrong-sig-size',
 		'key-container-trailing-bytes-rejected',
 		'hybrid-policy-explicit-transition-returns-structured-flag',
+		'slh-dsa-signing-rejects-short-provider-output-atomically',
+		'pqck-v1-slh-dsa-128f-header-is-stable',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'security-pqc'

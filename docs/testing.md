@@ -26,10 +26,11 @@ Every module carries three complementary verification layers:
 | `make test` | Native unit + law suites + runnable examples via `tools/test.py` |
 | `make lsan` | Every `*_test.v` and `examples/*/main.v` compiled and executed under `-gc none` GCC ASan/LSan/UBSan (0 leaks) |
 | `make tsan` | Concurrent `*_test.v` binaries (9 suites) compiled and executed under `-gc none` Linux GCC TSan (`setarch -R`, 0 races; enabled in CI via `run_tsan: true`) |
+| `make zeroize-prod` | Generated C volatile stores and Linux x86-64 `-prod -gc none` native wipe probes (`ZEROIZE_CC=gcc` or `clang`) |
 | `make lint` | `vlint` schema v2 config check + full-tree zero-diagnostic scan (`--check-suppressions`) |
 | `make bridge-provenance` | SHA-256 verification of vendored `drift_v` bridge |
 | `make drift-check` / `make drift-gate` | DRIFT config/contract integrity and full contract + mutant gate |
-| `make check-ci` | Full Linux CI parity: `make check && make tsan` (`make check` keeps `tsan` separate so environments without Linux GCC TSan see zero drift) |
+| `make check-ci` | Linux checks: `make check`, `make tsan`, and `make zeroize-prod` |
 | `v -os windows -check` | Cross-OS Windows check (plus native Windows CI runner) |
 
 For full Linux CI parity locally, run:

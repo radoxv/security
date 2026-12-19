@@ -1,5 +1,5 @@
 // Module pqc implements the V6 `crypto.pqc` surface: NIST FIPS 203/204/205
-// parameter validation, bounded standard key containers, anti-downgrade hybrid
+// parameter validation, bounded internal key containers, anti-downgrade hybrid
 // negotiation, capability discovery, and audited external PQC provider adapters.
 module pqc
 
@@ -21,7 +21,7 @@ pub const err_kat_failed = 120209
 pub const err_buffer_too_small = 120210
 pub const err_container_corrupt = 120211
 
-// Key container wire header constants ("PQCK", v1, 12-byte header).
+// Internal at-rest public-key container constants ("PQCK", v1, 12-byte header).
 pub const key_container_header_bytes = 12
 pub const key_container_version = u16(1)
 
@@ -90,9 +90,10 @@ pub fn suite_nist_level(s HybridSuite) int {
 	}
 }
 
-// pqc_to_algorithm_id maps a PqcAlgorithm to its corresponding primitives.AlgorithmId (or .unset if unmapped).
+// pqc_to_algorithm_id maps each PQC parameter set to its primitives.AlgorithmId.
 pub fn pqc_to_algorithm_id(alg PqcAlgorithm) primitives.AlgorithmId {
 	return match alg {
+		.unset { .unset }
 		.ml_kem_512 { .ml_kem_512 }
 		.ml_kem_768 { .ml_kem_768 }
 		.ml_kem_1024 { .ml_kem_1024 }
@@ -100,7 +101,9 @@ pub fn pqc_to_algorithm_id(alg PqcAlgorithm) primitives.AlgorithmId {
 		.ml_dsa_65 { .ml_dsa_65 }
 		.ml_dsa_87 { .ml_dsa_87 }
 		.slh_dsa_sha2_128s { .slh_dsa_sha2_128s }
-		else { .unset }
+		.slh_dsa_sha2_128f { .slh_dsa_sha2_128f }
+		.slh_dsa_sha2_192s { .slh_dsa_sha2_192s }
+		.slh_dsa_sha2_256s { .slh_dsa_sha2_256s }
 	}
 }
 
@@ -185,48 +188,16 @@ pub fn params_for(alg PqcAlgorithm) !PqcParams {
 				nist_level:              5
 			}
 		}
-		.slh_dsa_sha2_128s {
+		.slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_sha2_192s, .slh_dsa_sha2_256s {
+			pk_bytes, sig_bytes, level := primitives.slh_dsa_sha2_sizes(pqc_to_algorithm_id(alg))
 			PqcParams{
-				algorithm:               .slh_dsa_sha2_128s
+				algorithm:               alg
 				is_kem:                  false
-				public_key_bytes:        32
-				secret_key_bytes:        64
-				ciphertext_or_sig_bytes: 7856
+				public_key_bytes:        pk_bytes
+				secret_key_bytes:        2 * pk_bytes
+				ciphertext_or_sig_bytes: sig_bytes
 				shared_secret_bytes:     0
-				nist_level:              1
-			}
-		}
-		.slh_dsa_sha2_128f {
-			PqcParams{
-				algorithm:               .slh_dsa_sha2_128f
-				is_kem:                  false
-				public_key_bytes:        32
-				secret_key_bytes:        64
-				ciphertext_or_sig_bytes: 17088
-				shared_secret_bytes:     0
-				nist_level:              1
-			}
-		}
-		.slh_dsa_sha2_192s {
-			PqcParams{
-				algorithm:               .slh_dsa_sha2_192s
-				is_kem:                  false
-				public_key_bytes:        48
-				secret_key_bytes:        96
-				ciphertext_or_sig_bytes: 16224
-				shared_secret_bytes:     0
-				nist_level:              3
-			}
-		}
-		.slh_dsa_sha2_256s {
-			PqcParams{
-				algorithm:               .slh_dsa_sha2_256s
-				is_kem:                  false
-				public_key_bytes:        64
-				secret_key_bytes:        128
-				ciphertext_or_sig_bytes: 29792
-				shared_secret_bytes:     0
-				nist_level:              5
+				nist_level:              level
 			}
 		}
 		.unset {
@@ -317,7 +288,7 @@ fn wire_code_to_alg(code u16) !PqcAlgorithm {
 	}
 }
 
-// encode_key_container_into serializes alg and exact-length public key_bytes into dst atomically.
+// encode_key_container_into serializes an exact-length public key in internal PQCK v1 format.
 pub fn encode_key_container_into(alg PqcAlgorithm, key_bytes []u8, mut dst []u8) !int {
 	p := params_for(alg)!
 	if key_bytes.len != p.public_key_bytes {
@@ -347,7 +318,7 @@ pub fn encode_key_container_into(alg PqcAlgorithm, key_bytes []u8, mut dst []u8)
 	return total
 }
 
-// parse_key_container parses a bounded key container and verifies alg is in allowed and length matches FIPS.
+// parse_key_container reads bounded internal PQCK v1 public keys with explicit algorithm and size checks.
 pub fn parse_key_container(data []u8, allowed []PqcAlgorithm, max_bytes int) !ParsedKeyContainer {
 	if allowed.len == 0 || max_bytes <= key_container_header_bytes {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'empty allowlist or invalid max_bytes')
@@ -375,15 +346,15 @@ pub fn parse_key_container(data []u8, allowed []PqcAlgorithm, max_bytes int) !Pa
 		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'key container algorithm not in allowlist')
 	}
 	declared_len := (u32(data[8]) << 24) | (u32(data[9]) << 16) | (u32(data[10]) << 8) | u32(data[11])
-	actual_len := u32(data.len - key_container_header_bytes)
-	if declared_len != actual_len {
+	actual_len := data.len - key_container_header_bytes
+	if u64(declared_len) != u64(actual_len) {
 		return errors.new_literal(err_container_corrupt, .corrupt, 'key container payload length mismatch')
 	}
 	p := params_for(alg)!
-	if int(declared_len) != p.public_key_bytes {
+	if actual_len != p.public_key_bytes {
 		return errors.new_literal(err_size_mismatch, .invalid_input, 'key container payload size does not match fips params')
 	}
-	key_len := int(declared_len)
+	key_len := actual_len
 	mut cloned := []u8{len: key_len, cap: key_len}
 	unsafe { cloned.flags.set(.noslices) }
 	for i := 0; i < key_len; i++ {
@@ -629,7 +600,7 @@ pub fn (p KemProvider) decapsulate_into(alg PqcAlgorithm, key &primitives.Key, c
 	return written
 }
 
-// PqcSignFn signs message under alg and secret_key into dst.
+// PqcSignFn writes the exact signature into dst without resizing or replacing it.
 pub type PqcSignFn = fn (self voidptr, alg PqcAlgorithm, secret_key []u8, message []u8, mut dst []u8) !int
 
 // PqcVerifyFn verifies canonical signature over message under alg and public_key.
@@ -688,7 +659,10 @@ mut:
 fn pqc_sign_op(secret_key []u8, user_data voidptr) !int {
 	mut ctx := unsafe { &PqcSignCtx(user_data) }
 	return ctx.provider.ref.sign_fn(ctx.provider.ref.self, ctx.alg, secret_key, ctx.message, mut
-		ctx.scratch)
+		ctx.scratch) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_unavailable, .unavailable, 'pqc provider sign failed')
+	}
 }
 
 // sign_into validates active primitives.Key (.sign_verify) and exact FIPS 204/205 sizes, staging output atomically into dst.
@@ -723,23 +697,24 @@ pub fn (p PqcSignatureProvider) sign_into(alg PqcAlgorithm, key &primitives.Key,
 		provider: p
 		alg:      alg
 		message:  message
-		scratch:  scratch
+		scratch:  unsafe { scratch[..] }
 	}
 	defer {
 		unsafe { free(ctx) }
 	}
 	written := key.with_key_for_usage(pqc_to_algorithm_id(alg), .sign_verify, true, pqc_sign_op,
 		voidptr(ctx))!
-	if written <= 0 || written > params.ciphertext_or_sig_bytes || written > dst.len {
+	if written != params.ciphertext_or_sig_bytes || ctx.scratch.data != scratch.data
+		|| ctx.scratch.len != scratch.len || ctx.scratch.cap != scratch.cap {
 		return errors.new_literal(err_size_mismatch, .invalid_input, 'provider produced invalid signature length')
 	}
 	for i := 0; i < written; i++ {
-		dst[i] = ctx.scratch[i]
+		dst[i] = scratch[i]
 	}
 	return written
 }
 
-// verify validates exact FIPS 204/205 public key and signature lengths, failing with err_verify_failed on mismatch.
+// verify rejects wrong lengths with err_size_mismatch and invalid signatures with err_verify_failed.
 pub fn (p PqcSignatureProvider) verify(alg PqcAlgorithm, public_key []u8, message []u8, signature []u8) ! {
 	if !p.is_valid() {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'uninitialized pqc signature provider')

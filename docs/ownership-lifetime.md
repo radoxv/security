@@ -17,7 +17,10 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
   Calling `destroy()` repeatedly or on a zero value is a safe no-op.
 - **Best-effort secret zeroization:** `primitives.Key.destroy()`,
   `secrets.SecretBytes.destroy()`, and `secrets.SecretStore.destroy()` overwrite
-  retained secret byte buffers with `memory.zeroize_bytes()` before freeing.
+  the full capacity of exclusively owned secret byte buffers with
+  `memory.zeroize_bytes()` before freeing, even at logical length zero. Store
+  eviction and revocation use the same wipe. Borrowed buffers are wiped only
+  up to their logical length; their spare capacity is never touched.
   Zeroization is explicitly documented as best-effort: OS swap, core dumps,
   CPU registers, and copies made by callers outside `expose()` are external.
 - **Borrowed provider/clock/redactor handles (`*Ref`):** `observe.ClockRef`,
@@ -89,3 +92,16 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
   `CryptoInventory`, `InventoryDiff`, `PrivacyPolicy`) are safe for concurrent
   read-only queries while alive.
 - Zero background threads and zero global mutable state exist in the library.
+
+## 5. Optimized wipe gate
+
+On Linux x86-64, `make zeroize-prod` checks that the generated C uses volatile
+lvalues for byte-buffer and SHA-256 wipes. It then runs `-prod -gc none` probes
+with a separately compiled allocator hook observing live bytes just before
+`free`, and checks the optimized SHA-256 wipe's byte and word stores. The gate
+uses GCC by default; select Clang with `make zeroize-prod ZEROIZE_CC=clang`.
+The Linux x86-64 `make tsan` CI target and local `make check-ci` include the
+default compiler gate. Native assertions also cover the vault scratch buffer
+on successful and rejected fetches, and generated C is checked for identity's
+MAC and entropy scratch cleanup. DRIFT observations are separate from the
+optimized-code check.

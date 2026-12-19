@@ -8,6 +8,7 @@ export V_C_ERROR_BUG_REPORT_DISABLED := 1
 V ?= $(or $(wildcard .toolchain/v/v),$(shell command -v v))
 VLINT ?= $(shell command -v vlint)
 DRIFT ?= $(shell command -v drift)
+ZEROIZE_CC ?= gcc
 VERSION := $(shell sed -n "s/^[[:space:]]*version: '\(.*\)'[[:space:]]*$$/\1/p" v.mod)
 EPOCH := $(shell git log -1 --format=%ct 2>/dev/null || date +%s)
 OUT ?= .build/dist
@@ -17,7 +18,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
+.PHONY: vmod-shim test fmt vet lsan tsan zeroize-prod lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -62,6 +63,9 @@ lsan: vmod-shim
 	done
 
 # Run concurrent test binaries under Linux GCC ThreadSanitizer (-gc none).
+ifeq ($(shell uname -sm),Linux x86_64)
+tsan: zeroize-prod
+endif
 tsan: vmod-shim
 	@mkdir -p .build/tsan
 	@for f in security_test.v primitives/primitives_test.v inventory/inventory_test.v capabilities/capabilities_test.v policy/policy_test.v secrets/secrets_test.v identity/identity_test.v sandbox/sandbox_test.v updates/updates_test.v privacy/privacy_test.v privacy_compute/privacy_compute_test.v; do \
@@ -88,6 +92,9 @@ ext-probe: vmod-shim
 	"$$tmp/ext_gc" >/dev/null; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -nocache -gc none -cc gcc -cflags '-O0 -fsanitize=address,leak,undefined' -o "$$tmp/ext_lsan" "$$tmp/ext_probe.v"; \
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/ext_lsan" >/dev/null
+
+zeroize-prod: vmod-shim
+	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/check_zeroize_prod.py --cc '$(ZEROIZE_CC)'
 
 lint:
 	'$(VLINT)' check-config --config vlint.toml .
@@ -121,7 +128,7 @@ bridge-provenance:
 
 check: check-imports check-docs ext-probe fmt vet test lsan lint drift-check drift-gate bridge-provenance
 
-check-ci: check tsan
+check-ci: check tsan zeroize-prod
 
 package:
 	tools/package.sh security '$(VERSION)' '$(EPOCH)' '$(OUT)' $(if $(BIN),'$(BIN)')

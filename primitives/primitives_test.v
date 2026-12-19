@@ -561,6 +561,68 @@ fn mock_persist_fail(_ string, _ u64, _ voidptr) ! {
 	return errors.new_literal(err_provider_unavailable, .unavailable, 'disk full')
 }
 
+fn test_generic_signature_provider_enforces_slh_dsa_sizes() ! {
+	raw := []u8{len: 64, init: u8(0x11)}
+	mut dst := []u8{len: 17088, init: u8(0xa5)}
+	short_sig := []u8{len: 1}
+	defer {
+		unsafe {
+			raw.free()
+			dst.free()
+			short_sig.free()
+		}
+	}
+	mut key := new_key(KeyConfig{
+		key_id:      'slh-dsa'
+		algorithm:   .slh_dsa_sha2_128f
+		usage:       .sign_verify
+		policy_mode: .standard_approved_only
+	}, raw)!
+	defer {
+		key.destroy()
+	}
+	p := open_signature_provider(SignatureProviderRef{
+		name:         'mock-slh-dsa'
+		algorithm:    .slh_dsa_sha2_128f
+		sign_fn:      fn (_ voidptr, _ []u8, _ []u8, mut output []u8) !int {
+			output[0] = 0x11
+			return 1
+		}
+		verify_fn:    fn (_ voidptr, _ []u8, _ []u8, _ []u8) !bool {
+			return true
+		}
+		self_test_fn: mock_sig_self_test
+	})!
+	if _ := p.sign_into(&key, []u8{}, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_provider_unavailable
+		errors.destroy_error(err)
+	}
+	assert dst.all(it == 0xa5)
+	if _ := p.verify(raw[..32], []u8{}, short_sig) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	p.verify(raw[..32], []u8{}, dst)!
+}
+
+fn test_borrowed_wipe_does_not_touch_spare_capacity() {
+	mut backing := []u8{len: 4, init: u8(0xa5)}
+	defer {
+		unsafe { backing.free() }
+	}
+	mut view := unsafe { backing[1..3] }
+	unsafe { view.cap = backing.cap - 1 }
+	zeroize_bytes(mut view)
+	assert backing[0] == 0xa5 && backing[1] == 0 && backing[2] == 0 && backing[3] == 0xa5
+	unsafe { view.len = 0 }
+	zeroize_bytes(mut view)
+	assert backing[3] == 0xa5
+}
+
 fn test_nonce_guard_max_u64_and_persist_failure_rollback() ! {
 	// Single-message guard starting at max_u64 must issue final nonce without u64 wraparound and then exhaust.
 	mut g := new_nonce_guard(NonceGuardConfig{

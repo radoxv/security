@@ -16,11 +16,14 @@ fn make_inv_digest(tag string) inspect.Digest {
 }
 
 fn make_inv_sample_project() !inspect.Project {
-	src := 'module app
+	return make_inv_project('module app
 import crypto.md5
 import crypto.ed25519
 import crypto.unknown_legacy
-'
+')
+}
+
+fn make_inv_project(src string) !inspect.Project {
 	inputs := [
 		inspect.SourceInput{
 			path:    'app.v'
@@ -66,6 +69,38 @@ fn run_inventory_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	observed_writes := []string{}
 
 	match op {
+		'inv_scan_modern_crypto_imports' {
+			mut proj := make_inv_project('module app
+import x.crypto.chacha20poly1305
+import x.crypto.curve25519
+import crypto.x25519
+import x.crypto.mldsa
+import x.crypto.slhdsa
+import x.crypto.hpke
+import crypto.sha3
+import vpqc.hybrid.hpke
+import crypto.aes
+import crypto.x509
+')!
+			defer {
+				proj.destroy()
+			}
+			mut inv := inventory.scan_project(&proj, inventory.InventoryLimits{
+				max_assets:     16
+				max_unknowns:   16
+				max_json_bytes: 8192
+			})!
+			defer {
+				inv.destroy()
+			}
+			int_out = i64(inv.asset_count())
+			int_sec = i64(inv.unknown_count())
+			aes := inv.unknown_at(5)!
+			x509 := inv.unknown_at(6)!
+			text_out = '${aes.symbol},${x509.symbol}'
+			text_out_owned = true
+			bool_out = inv.is_exhaustive_scan()
+		}
 		'inv_scan_sample_project' {
 			mut proj := make_inv_sample_project()!
 			defer {
@@ -602,6 +637,7 @@ fn test_security_inventory_contract() ! {
 		'diff-preserves-duplicate-multiset-multiplicity',
 		'diff-represents-line-and-path-moves-as-remove-and-add',
 		'diff-uninitialized-inventory-fails-closed',
+		'scan-modern-crypto-imports-without-inferring-parameters',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'security-inventory'
