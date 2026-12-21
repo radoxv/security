@@ -4,6 +4,8 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+- **DRIFT:** Bind interrupted sandbox reports and legacy error compatibility to DRIFT.
+
 - **`security.sandbox`:** add `Sandbox.run_reported` to retain provider output and resource accounting on mid-run cancellation or timeout without changing `Sandbox.run` errors.
 
 ## 0.3.0

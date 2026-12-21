@@ -111,8 +111,28 @@ then.ok = false
 then.error_code = "120801"
 then.category = "invalid_input"
 
+[cases.reported-interruption-keeps-provider-accounting-and-legacy-errors]
+at = ["unit"]
+writes = []
+when.operation = "sb_reported_interruption"
+then.ok = true
+then.status = "canceled"
+then.timeout_status = "killed_timeout"
+then.text_output = "x"
+then.timeout_output = "x"
+then.exit_code = 17
+then.wall_elapsed_ms = 42
+then.memory_peak_bytes = 4096
+then.fuel_consumed = 123
+then.timeout_exit_code = 17
+then.timeout_wall_elapsed_ms = 42
+then.timeout_memory_peak_bytes = 4096
+then.timeout_fuel_consumed = 123
+then.canceled_legacy_code = 120810
+then.timeout_legacy_code = 120811
+
 [approval]
-behavior_ref = "dr2b:bfccf0ea92d7"
+behavior_ref = "dr2b:728efa8e53a1"
 assurance_ref = "dr2a:10e19a007d75"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T12:09:40Z
+at = 2026-12-21T02:20:38Z

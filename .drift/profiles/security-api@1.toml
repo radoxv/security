@@ -21,4 +21,16 @@ int_secondary = { type = "int", ptr = "/int_secondary" }
 bool_output = { type = "bool", ptr = "/bool_output" }
 bool_secondary = { type = "bool", ptr = "/bool_secondary" }
 text_output = { type = "string", ptr = "/text_output" }
+timeout_status = { type = "string", ptr = "/timeout_status" }
+timeout_output = { type = "string", ptr = "/timeout_output" }
+exit_code = { type = "int", ptr = "/exit_code" }
+wall_elapsed_ms = { type = "int", ptr = "/wall_elapsed_ms" }
+memory_peak_bytes = { type = "int", ptr = "/memory_peak_bytes" }
+fuel_consumed = { type = "int", ptr = "/fuel_consumed" }
+timeout_exit_code = { type = "int", ptr = "/timeout_exit_code" }
+timeout_wall_elapsed_ms = { type = "int", ptr = "/timeout_wall_elapsed_ms" }
+timeout_memory_peak_bytes = { type = "int", ptr = "/timeout_memory_peak_bytes" }
+timeout_fuel_consumed = { type = "int", ptr = "/timeout_fuel_consumed" }
+canceled_legacy_code = { type = "int", ptr = "/canceled_legacy_code" }
+timeout_legacy_code = { type = "int", ptr = "/timeout_legacy_code" }
 hex_output = { type = "string", ptr = "/hex_output" }
