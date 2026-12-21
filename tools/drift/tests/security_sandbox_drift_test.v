@@ -63,8 +63,146 @@ fn sb_drift_limits() sandbox.SandboxLimits {
 	}
 }
 
+struct ReportedInterruptionState {
+mut:
+	now    u64
+	cancel &bctx.Cancel = unsafe { nil }
+}
+
+fn reported_interruption_clock(self voidptr) u64 {
+	return unsafe { (&ReportedInterruptionState(self)).now }
+}
+
+fn reported_interruption_provider(self voidptr, mut ctx bctx.Context, _ sandbox.PluginManifest, _ []u8, _ sandbox.EffectiveSandboxPolicy, _ []u8, mut dst []u8) !sandbox.ProviderRunResult {
+	if ctx.cause_code() != 0 {
+		return error('provider invoked with an already interrupted context')
+	}
+	mut state := unsafe { &ReportedInterruptionState(self) }
+	if state.cancel == unsafe { nil } {
+		state.now = 100
+	} else {
+		state.cancel.cancel()
+	}
+	dst[0] = `x`
+	return sandbox.ProviderRunResult{
+		outcome:           .exited_error
+		exit_code:         17
+		output_len:        1
+		wall_elapsed_ms:   42
+		memory_peak_bytes: 4096
+		fuel_consumed:     123
+	}
+}
+
+fn run_interrupted_provider(timeout bool, legacy bool) !sandbox.ExitReport {
+	mut state := ReportedInterruptionState{}
+	clock := bctx.new_monotonic_source(reported_interruption_clock, &state, 1)!
+	mut root := bctx.background_with_clock(clock)!
+	defer {
+		root.destroy()
+	}
+	mut bctx_run, mut cancel := bctx.with_deadline_bounded(mut root, 100, 4, 4)!
+	defer {
+		cancel.close()
+		bctx_run.destroy()
+	}
+	if !timeout {
+		state.cancel = &cancel
+	}
+	mut sb := sandbox.new_sandbox(sandbox.SandboxConfig{
+		backend:          .os_process_cgroups
+		limits:           sb_drift_limits()
+		egress:           sandbox.EgressPolicy{ mode: .deny_all }
+		tcb_boundary:     'linux-ns-cgroup-v2'
+		enforcement_mode: .os_enforced_required
+	}, sandbox.IsolationProviderRef{
+		self:                  &state
+		name:                  'interrupting-mock'
+		backend:               .os_process_cgroups
+		enforces_os_isolation: true
+		supports_policy_fn:    sb_drift_supports
+		run_fn:                reported_interruption_provider
+	})!
+	defer {
+		sb.destroy()
+	}
+	artifact := [u8(1)]
+	defer {
+		unsafe { artifact.free() }
+	}
+	manifest := sandbox.PluginManifest{
+		name:             'p1'
+		abi_version:      1
+		artifact_digest:  inspect.sha256_bytes(artifact)
+		required_backend: .os_process_cgroups
+	}
+	if legacy {
+		return sb.run(mut bctx_run, manifest, artifact, []u8{})
+	}
+	return sb.run_reported(mut bctx_run, manifest, artifact, []u8{})
+}
+
+fn legacy_interruption_code(timeout bool) int {
+	if mut report := run_interrupted_provider(timeout, true) {
+		report.destroy()
+		return 0
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return code
+	}
+}
+
+fn observe_sandbox_interruption(mut ctx drift_v.DriftContext, case_id string) ! {
+	mut canceled := run_interrupted_provider(false, false)!
+	defer {
+		canceled.destroy()
+	}
+	mut timed_out := run_interrupted_provider(true, false)!
+	defer {
+		timed_out.destroy()
+	}
+	output := canceled.output.bytestr()
+	timeout_output := timed_out.output.bytestr()
+	defer {
+		unsafe {
+			output.free()
+			timeout_output.free()
+		}
+	}
+	obs := json2.Any({
+		'ok':                        json2.Any(canceled.is_valid() && timed_out.is_valid())
+		'status':                    json2.Any(canceled.outcome.str())
+		'timeout_status':            json2.Any(timed_out.outcome.str())
+		'text_output':               json2.Any(output)
+		'timeout_output':            json2.Any(timeout_output)
+		'exit_code':                 json2.Any(canceled.exit_code)
+		'wall_elapsed_ms':           json2.Any(canceled.wall_elapsed_ms)
+		'memory_peak_bytes':         json2.Any(canceled.memory_peak_bytes)
+		'fuel_consumed':             json2.Any(canceled.fuel_consumed)
+		'timeout_exit_code':         json2.Any(timed_out.exit_code)
+		'timeout_wall_elapsed_ms':   json2.Any(timed_out.wall_elapsed_ms)
+		'timeout_memory_peak_bytes': json2.Any(timed_out.memory_peak_bytes)
+		'timeout_fuel_consumed':     json2.Any(timed_out.fuel_consumed)
+		'canceled_legacy_code':      json2.Any(legacy_interruption_code(false))
+		'timeout_legacy_code':       json2.Any(legacy_interruption_code(true))
+	})
+	encoded := obs.json_str()
+	defer {
+		unsafe { encoded.free() }
+	}
+	ctx.check_projection(case_id, encoded)!
+	if !ctx.in_mutation {
+		ctx.record_observation_with_writes(case_id, json2.decode[json2.Any](encoded)!, []string{})
+	}
+}
+
 fn run_sandbox_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
+	if op == 'sb_reported_interruption' {
+		observe_sandbox_interruption(mut ctx, case_id)!
+		return
+	}
 	mut ok := true
 	mut err_code := ''
 	mut category := ''
@@ -576,6 +714,7 @@ fn test_security_sandbox_contract() ! {
 		'deadline-exceeded-returns-timeout',
 		'provider-receives-effective-egress-allowlist-and-verified-artifact',
 		'unset-enforcement-mode-fails-closed',
+		'reported-interruption-keeps-provider-accounting-and-legacy-errors',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'security-sandbox'

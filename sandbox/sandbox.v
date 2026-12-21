@@ -386,15 +386,24 @@ pub fn (s &Sandbox) is_valid() bool {
 	return s.initialized && s.mtx != unsafe { nil }
 }
 
-fn map_ctx_check(ctx &bctx.Context) ! {
-	ctx.check() or {
-		code := errors.code_of(err)
-		errors.destroy_error(err)
-		if code == bctx.err_deadline_exceeded {
-			return errors.new_literal(err_timeout, .timeout, 'sandbox execution deadline exceeded')
-		}
-		return errors.new_literal(err_canceled, .canceled, 'sandbox execution canceled')
+fn context_outcome(ctx &bctx.Context) ExitOutcome {
+	return match ctx.cause_code() {
+		0 { .unset }
+		bctx.err_deadline_exceeded { .killed_timeout }
+		else { .canceled }
 	}
+}
+
+fn context_error(outcome ExitOutcome) IError {
+	if outcome == .killed_timeout {
+		return errors.new_literal(err_timeout, .timeout, 'sandbox execution deadline exceeded')
+	}
+	return errors.new_literal(err_canceled, .canceled, 'sandbox execution canceled')
+}
+
+struct RunInterruption {
+mut:
+	outcome ExitOutcome
 }
 
 fn mount_allowed(allowed []MountRule, req MountRule) bool {
@@ -408,16 +417,45 @@ fn mount_allowed(allowed []MountRule, req MountRule) bool {
 	return false
 }
 
-// run checks ctx cancellation/deadline, verifies artifact_bytes against manifest.artifact_digest, enforces
-// hostcall/mount/egress subsets, and delegates with the full EffectiveSandboxPolicy to the provider.
+// run enforces policy and delegates to the provider like run_reported, but
+// returns err_canceled or err_timeout if the context is done after the provider returns.
 pub fn (mut s Sandbox) run(mut ctx bctx.Context, manifest PluginManifest, artifact_bytes []u8, input []u8) !ExitReport {
+	mut interrupted := RunInterruption{}
+	mut report := s.run_internal(mut ctx, manifest, artifact_bytes, input, mut interrupted) or {
+		if interrupted.outcome != .unset {
+			errors.destroy_error(err)
+			return context_error(interrupted.outcome)
+		}
+		return err
+	}
+	if interrupted.outcome != .unset {
+		report.destroy()
+		return context_error(interrupted.outcome)
+	}
+	return report
+}
+
+// run_reported verifies the artifact digest and enforces sandbox policy before
+// delegating. If the provider returns a result with valid output bounds and ctx
+// is then done, return its output and accounting with the context's outcome.
+// Pre-execution cancellation/deadline and provider errors still return errors.
+// The caller owns a successful report and must destroy it under -gc none.
+pub fn (mut s Sandbox) run_reported(mut ctx bctx.Context, manifest PluginManifest, artifact_bytes []u8, input []u8) !ExitReport {
+	mut interrupted := RunInterruption{}
+	return s.run_internal(mut ctx, manifest, artifact_bytes, input, mut interrupted)
+}
+
+fn (mut s Sandbox) run_internal(mut ctx bctx.Context, manifest PluginManifest, artifact_bytes []u8, input []u8, mut interrupted RunInterruption) !ExitReport {
 	if !s.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sandbox')
 	}
 	if !ctx.is_initialized() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
 	}
-	map_ctx_check(&ctx)!
+	preflight := context_outcome(&ctx)
+	if preflight != .unset {
+		return context_error(preflight)
+	}
 	manifest.validate()!
 	if manifest.required_backend != s.cfg.backend {
 		return errors.new_literal(err_provider_incapable, .unsupported, 'manifest required_backend does not match sandbox backend')
@@ -477,8 +515,9 @@ pub fn (mut s Sandbox) run(mut ctx bctx.Context, manifest PluginManifest, artifa
 	}
 	res := s.provider.run_fn(s.provider.self, mut ctx, manifest, artifact_bytes, eff,
 		input, mut scratch)!
-	map_ctx_check(&ctx)!
-	if res.outcome == .unset {
+	interrupted.outcome = context_outcome(&ctx)
+	outcome := if interrupted.outcome == .unset { res.outcome } else { interrupted.outcome }
+	if outcome == .unset {
 		return errors.new_literal(err_provider_unavailable, .unavailable, 'provider returned unset outcome')
 	}
 	if res.output_len < 0 || res.output_len > scratch.len {
@@ -489,7 +528,7 @@ pub fn (mut s Sandbox) run(mut ctx bctx.Context, manifest PluginManifest, artifa
 		out[i] = scratch[i]
 	}
 	return ExitReport{
-		outcome:           res.outcome
+		outcome:           outcome
 		exit_code:         res.exit_code
 		output:            out
 		wall_elapsed_ms:   res.wall_elapsed_ms
