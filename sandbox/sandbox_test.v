@@ -61,6 +61,114 @@ fn mock_run(self voidptr, mut ctx bctx.Context, manifest PluginManifest, artifac
 	}
 }
 
+struct InterruptingProviderState {
+mut:
+	cancel &bctx.Cancel = unsafe { nil }
+	now    u64
+}
+
+fn interruption_clock(self voidptr) u64 {
+	return unsafe { (&InterruptingProviderState(self)).now }
+}
+
+fn interrupting_run(self voidptr, mut ctx bctx.Context, _ PluginManifest, _ []u8, _ EffectiveSandboxPolicy, _ []u8, mut dst []u8) !ProviderRunResult {
+	assert ctx.cause_code() == 0
+	mut state := unsafe { &InterruptingProviderState(self) }
+	if state.cancel != unsafe { nil } {
+		state.cancel.cancel()
+	} else {
+		state.now = 100
+	}
+	dst[0] = `x`
+	return ProviderRunResult{
+		outcome:           .exited_error
+		exit_code:         17
+		output_len:        1
+		wall_elapsed_ms:   42
+		memory_peak_bytes: 4096
+		fuel_consumed:     123
+	}
+}
+
+fn test_run_reported_retains_accounting_after_cancellation_and_timeout() ! {
+	for timeout in [false, true]! {
+		assert_mid_run_interruption(timeout, false)!
+		assert_mid_run_interruption(timeout, true)!
+	}
+}
+
+fn assert_mid_run_interruption(timeout bool, legacy bool) ! {
+	mut state := InterruptingProviderState{}
+	src := bctx.new_monotonic_source(interruption_clock, &state, 1)!
+	mut root := bctx.background_with_clock(src)!
+	defer {
+		root.destroy()
+	}
+	mut ctx, mut cancel := bctx.with_deadline_bounded(mut root, 100, 4, 4)!
+	defer {
+		cancel.close()
+		ctx.destroy()
+	}
+	if !timeout {
+		state.cancel = &cancel
+	}
+	mut sb := new_sandbox(SandboxConfig{
+		backend:          .os_process_cgroups
+		limits:           valid_limits()
+		egress:           EgressPolicy{ mode: .deny_all }
+		tcb_boundary:     'linux-ns-cgroup-v2'
+		enforcement_mode: .os_enforced_required
+	}, IsolationProviderRef{
+		self:                  &state
+		name:                  'interrupting-mock'
+		backend:               .os_process_cgroups
+		enforces_os_isolation: true
+		supports_policy_fn:    mock_supports
+		run_fn:                interrupting_run
+	})!
+	defer {
+		sb.destroy()
+	}
+	artifact := [u8(1)]
+	defer {
+		unsafe { artifact.free() }
+	}
+	manifest := PluginManifest{
+		name:             'p1'
+		abi_version:      1
+		artifact_digest:  inspect.sha256_bytes(artifact)
+		required_backend: .os_process_cgroups
+	}
+	if legacy {
+		if mut unexpected := sb.run(mut ctx, manifest, artifact, artifact) {
+			unexpected.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == (if timeout { err_timeout } else { err_canceled })
+			errors.destroy_error(err)
+		}
+		return
+	}
+	mut report := sb.run_reported(mut ctx, manifest, artifact, artifact)!
+	defer {
+		report.destroy()
+	}
+	assert report.is_valid()
+	assert report.outcome == (if timeout {
+		ExitOutcome.killed_timeout
+	} else {
+		ExitOutcome.canceled
+	})
+	assert report.exit_code == 17
+	assert report.output.len == 1
+	assert report.output[0] == `x`
+	assert report.wall_elapsed_ms == 42
+	assert report.memory_peak_bytes == 4096
+	assert report.fuel_consumed == 123
+	assert report.enforced_by_os
+	assert report.tcb_boundary == 'linux-ns-cgroup-v2'
+}
+
 fn valid_limits() SandboxLimits {
 	return SandboxLimits{
 		memory_bytes:     resources.finite_limit(64 * 1024 * 1024)

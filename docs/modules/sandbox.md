@@ -37,9 +37,15 @@ cancellation, and provider fault.
 - Enums (`.unset` first): `IsolationBackendKind`, `MountMode`, `EgressMode`, `EnforcementMode { unset, os_enforced_required, test_mock_only }`, `ExitOutcome`.
 - `SandboxLimits`, `MountRule`, `EgressPolicy`, `HostCallPolicy`, `PluginManifest`, `SandboxConfig`, `EffectiveSandboxPolicy` (hands effective limits, mounts, full egress allowlist, hostcalls, artifact digest, and deadline directly to the provider).
 - `IsolationProviderRef` (`supports_policy_fn`, `run_fn` receiving `mut ctx bctx.Context` and `EffectiveSandboxPolicy`), `ExitReport` (`destroy()`).
-- `Sandbox`: `new_sandbox(cfg, provider) !Sandbox`, `run(mut ctx bctx.Context, manifest, artifact_bytes, input) !ExitReport` (verifies `artifact_bytes` digest before invoking provider), `destroy()`.
+- `Sandbox`: `new_sandbox(cfg, provider) !Sandbox`, `run(mut ctx bctx.Context, manifest, artifact_bytes, input) !ExitReport`, `run_reported(mut ctx bctx.Context, manifest, artifact_bytes, input) !ExitReport`, `destroy()`. Both run methods verify the artifact digest before invoking the provider.
 
 ## Invariants & Boundaries
 
 - **Fail closed, zero native fallback:** missing or incapable providers always return `err_provider_unavailable` or `err_provider_incapable`.
+- If the provider returns successfully with valid output bounds and the context
+  is then canceled or expired, `run_reported` returns `.canceled` or
+  `.killed_timeout` with the provider's exit code, output, and resource usage.
+  `run` still returns `err_canceled` or `err_timeout`. An already-done context
+  or a provider error still yields an error from either method. Destroy any
+  successful report under `-gc none`, including interrupted reports.
 - `ExitReport` explicitly records `enforced_by_os` and `tcb_boundary` so callers never mistake a test/mock provider for kernel-enforced isolation.
