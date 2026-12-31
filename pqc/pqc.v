@@ -25,6 +25,9 @@ pub const err_container_corrupt = 120211
 pub const key_container_header_bytes = 12
 pub const key_container_version = u16(1)
 
+const ml_kem_shared_secret_bytes = 32
+const pqc_max_signature_bytes = 29792 // SLH-DSA-SHA2-256s
+
 // PqcAlgorithm enumerates NIST FIPS 203/204/205 standardized algorithms.
 pub enum PqcAlgorithm {
 	unset
@@ -129,7 +132,7 @@ pub fn params_for(alg PqcAlgorithm) !PqcParams {
 				public_key_bytes:        800
 				secret_key_bytes:        1632
 				ciphertext_or_sig_bytes: 768
-				shared_secret_bytes:     32
+				shared_secret_bytes:     ml_kem_shared_secret_bytes
 				nist_level:              1
 			}
 		}
@@ -140,7 +143,7 @@ pub fn params_for(alg PqcAlgorithm) !PqcParams {
 				public_key_bytes:        1184
 				secret_key_bytes:        2400
 				ciphertext_or_sig_bytes: 1088
-				shared_secret_bytes:     32
+				shared_secret_bytes:     ml_kem_shared_secret_bytes
 				nist_level:              3
 			}
 		}
@@ -151,7 +154,7 @@ pub fn params_for(alg PqcAlgorithm) !PqcParams {
 				public_key_bytes:        1568
 				secret_key_bytes:        3168
 				ciphertext_or_sig_bytes: 1568
-				shared_secret_bytes:     32
+				shared_secret_bytes:     ml_kem_shared_secret_bytes
 				nist_level:              5
 			}
 		}
@@ -454,7 +457,7 @@ pub fn (mut o KemEncapOutput) destroy() {
 // KemEncapFn encapsulates against public_key writing ciphertext into dst_ct and shared secret into dst_ss.
 pub type KemEncapFn = fn (self voidptr, alg PqcAlgorithm, public_key []u8, mut dst_ct []u8, mut dst_ss []u8) !
 
-// KemDecapFn decapsulates ciphertext under secret_key writing shared secret into dst.
+// KemDecapFn writes the exact shared secret into dst without resizing or replacing it.
 pub type KemDecapFn = fn (self voidptr, alg PqcAlgorithm, secret_key []u8, ciphertext []u8, mut dst []u8) !
 
 // KemProviderRef describes an audited external ML-KEM provider vtable prior to self-test gating.
@@ -573,31 +576,29 @@ pub fn (p KemProvider) decapsulate_into(alg PqcAlgorithm, key &primitives.Key, c
 	if dst.len < params.shared_secret_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for shared secret')
 	}
-	mut scratch := []u8{len: params.shared_secret_bytes, cap: params.shared_secret_bytes}
-	unsafe { scratch.flags.set(.noslices) }
+	mut storage := [ml_kem_shared_secret_bytes]u8{}
+	mut scratch := unsafe { (&u8(&storage[0])).vbytes(storage.len) }
 	defer {
-		if scratch.len > 0 {
-			memory.zeroize_bytes(mut scratch)
-		}
-		if scratch.cap > 0 {
-			unsafe { scratch.free() }
-		}
+		memory.zeroize_bytes(mut scratch)
 	}
-	mut ctx := &KemDecapCtx{
+	mut ctx := KemDecapCtx{
 		provider:   p
 		alg:        alg
 		ciphertext: ciphertext
 		scratch:    scratch
 	}
-	defer {
-		unsafe { free(ctx) }
-	}
+	unsafe { ctx.scratch.flags.set(.nofree | .nogrow) }
+	ctx_ptr := unsafe { &ctx }
 	written := key.with_key_for_usage(pqc_to_algorithm_id(alg), .kem_encap_decap, false,
-		kem_decap_op, voidptr(ctx))!
-	for i := 0; i < written; i++ {
-		dst[i] = ctx.scratch[i]
+		kem_decap_op, voidptr(ctx_ptr))!
+	if written != params.shared_secret_bytes || ctx.scratch.data != scratch.data
+		|| ctx.scratch.len != scratch.len || ctx.scratch.cap != scratch.cap {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'provider changed shared secret buffer')
 	}
-	return written
+	for i := 0; i < written; i++ {
+		dst[i] = scratch[i]
+	}
+	return params.shared_secret_bytes
 }
 
 // PqcSignFn writes the exact signature into dst without resizing or replacing it.
@@ -680,30 +681,27 @@ pub fn (p PqcSignatureProvider) sign_into(alg PqcAlgorithm, key &primitives.Key,
 	if params.is_kem {
 		return errors.new_literal(err_unsupported_algorithm, .unsupported, 'algorithm is not a signature algorithm')
 	}
+	if params.ciphertext_or_sig_bytes > pqc_max_signature_bytes {
+		return errors.new_literal(err_size_mismatch, .invalid_input, 'signature size exceeds staging capacity')
+	}
 	if dst.len < params.ciphertext_or_sig_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for signature')
 	}
-	mut scratch := []u8{len: params.ciphertext_or_sig_bytes, cap: params.ciphertext_or_sig_bytes}
-	unsafe { scratch.flags.set(.noslices) }
+	mut storage := [pqc_max_signature_bytes]u8{}
+	mut scratch := unsafe { (&u8(&storage[0])).vbytes(params.ciphertext_or_sig_bytes) }
 	defer {
-		if scratch.len > 0 {
-			memory.zeroize_bytes(mut scratch)
-		}
-		if scratch.cap > 0 {
-			unsafe { scratch.free() }
-		}
+		memory.zeroize_bytes(mut scratch)
 	}
-	mut ctx := &PqcSignCtx{
+	mut ctx := PqcSignCtx{
 		provider: p
 		alg:      alg
 		message:  message
-		scratch:  unsafe { scratch[..] }
+		scratch:  scratch
 	}
-	defer {
-		unsafe { free(ctx) }
-	}
+	unsafe { ctx.scratch.flags.set(.nofree | .nogrow) }
+	ctx_ptr := unsafe { &ctx }
 	written := key.with_key_for_usage(pqc_to_algorithm_id(alg), .sign_verify, true, pqc_sign_op,
-		voidptr(ctx))!
+		voidptr(ctx_ptr))!
 	if written != params.ciphertext_or_sig_bytes || ctx.scratch.data != scratch.data
 		|| ctx.scratch.len != scratch.len || ctx.scratch.cap != scratch.cap {
 		return errors.new_literal(err_size_mismatch, .invalid_input, 'provider produced invalid signature length')
@@ -711,7 +709,7 @@ pub fn (p PqcSignatureProvider) sign_into(alg PqcAlgorithm, key &primitives.Key,
 	for i := 0; i < written; i++ {
 		dst[i] = scratch[i]
 	}
-	return written
+	return params.ciphertext_or_sig_bytes
 }
 
 // verify rejects wrong lengths with err_size_mismatch and invalid signatures with err_verify_failed.

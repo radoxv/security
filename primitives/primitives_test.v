@@ -94,7 +94,7 @@ fn test_sha384_sha512_vectors_and_buffer_atomicity() ! {
 }
 
 fn failing_entropy_fn(mut dst []u8, user_data voidptr) ! {
-	_ = dst
+	dst[0] = 0x11
 	_ = user_data
 	return errors.new_literal(err_entropy_unavailable, .unavailable, 'injected entropy failure')
 }
@@ -122,6 +122,33 @@ fn test_entropy_source_system_and_custom_failure() ! {
 	for b in dst {
 		assert b == u8(0x3c)
 	}
+}
+
+fn test_random_nonce_failure_preserves_destination_and_issue_count() ! {
+	mut guard := new_nonce_guard(NonceGuardConfig{
+		key_id:  'random-nonce'
+		policy:  NoncePolicy{
+			mode:            .random_96_bounded
+			max_messages:    2
+			rekey_threshold: 1
+		}
+		entropy: custom_entropy(failing_entropy_fn, unsafe { nil })!
+	})!
+	defer {
+		guard.destroy()
+	}
+	mut dst := []u8{len: nonce_96_bytes, init: u8(0xa5)}
+	defer {
+		unsafe { dst.free() }
+	}
+	if _ := guard.next_nonce_into(mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_entropy_unavailable
+		errors.destroy_error(err)
+	}
+	assert dst.all(it == 0xa5)
+	assert guard.issued_count() == 0
 }
 
 struct PersistState {
