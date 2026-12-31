@@ -90,6 +90,9 @@ mut:
 
 // CryptoErasureStore owns volatile epoch DEKs. It is thread-safe while alive;
 // destroy must be called by the sole owner after all users have stopped.
+// Never reuse a live store across fork() or seal under an epoch restored
+// from a VM snapshot. Use a fresh store and epoch in the child, or a fresh
+// epoch with fresh entropy after restore, before sealing more records.
 pub struct CryptoErasureStore {
 mut:
 	state    &ErasureStoreState = unsafe { nil }
@@ -328,6 +331,9 @@ pub fn (mut s CryptoErasureStore) seal_at_rest(tenant string, epoch_id u64, reco
 	defer {
 		wipe_and_free_secret_buffer(mut ciphertext)
 	}
+	// Reserve the nonce before handing it to the provider, even if sealing fails.
+	epoch.next++
+	t.epochs[epoch_id] = epoch
 	n := s.provider.seal_fn(s.provider.self, epoch.key, wire[17..29], plaintext, wire[..aad_end], mut ciphertext) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'erasure provider seal failed')
@@ -338,8 +344,6 @@ pub fn (mut s CryptoErasureStore) seal_at_rest(tenant string, epoch_id u64, reco
 	for i in 0 .. n {
 		wire[aad_end + i] = ciphertext[i]
 	}
-	epoch.next++
-	t.epochs[epoch_id] = epoch
 	committed = true
 	return SealedEnvelope{
 		wire:              wire

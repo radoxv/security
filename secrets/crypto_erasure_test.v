@@ -60,6 +60,64 @@ fn erasure_file_fixture_key(_ voidptr, mut dst []u8) ! {
 
 fn erasure_file_fixture_self_test(_ voidptr) ! {}
 
+struct ErasureNonceProbe {
+mut:
+	calls  int
+	failed [12]u8
+	retry  [12]u8
+}
+
+fn erasure_fail_first_seal(self voidptr, key []u8, nonce []u8, input []u8, aad []u8, mut dst []u8) !int {
+	mut probe := unsafe { &ErasureNonceProbe(self) }
+	assert nonce.len == probe.failed.len
+	probe.calls++
+	if probe.calls == 1 {
+		for i, b in nonce {
+			probe.failed[i] = b
+		}
+		return errors.new_literal(secrets.err_provider_failed, .unavailable, 'injected seal failure')
+	}
+	for i, b in nonce {
+		probe.retry[i] = b
+	}
+	return erasure_file_fixture_seal(self, key, nonce, input, aad, mut dst)
+}
+
+fn test_erasure_failed_seal_consumes_nonce() ! {
+	probe := &ErasureNonceProbe{}
+	defer {
+		unsafe { free(probe) }
+	}
+	mut store := secrets.new_crypto_erasure_store(erasure_config(), secrets.ErasureProviderRef{
+		self:         probe
+		algorithm:    .aes_256_gcm
+		entropy_fn:   erasure_file_fixture_key
+		seal_fn:      erasure_fail_first_seal
+		open_fn:      erasure_short_aead
+		self_test_fn: erasure_file_fixture_self_test
+	})!
+	defer {
+		store.destroy()
+	}
+	store.create_epoch('tenant', 1)!
+	plain := [u8(1)]
+	defer {
+		unsafe { plain.free() }
+	}
+	if mut unexpected := store.seal_at_rest('tenant', 1, 'record', plain) {
+		unexpected.destroy()
+		assert false
+	} else {
+		erasure_expect(err, secrets.err_provider_failed)
+	}
+	mut retry := store.seal_at_rest('tenant', 1, 'record', plain)!
+	defer {
+		retry.destroy()
+	}
+	assert probe.calls == 2
+	assert probe.failed != probe.retry
+}
+
 fn test_erasure_rejects_missing_policy_provider_and_closed_values() ! {
 	mut zero := secrets.CryptoErasureStore{}
 	zero.destroy()
@@ -302,27 +360,7 @@ fn test_erasure_file_publication_and_malformed_envelopes() ! {
 	} else {
 		erasure_expect(err, secrets.err_invalid_input)
 	}
-	provider := $if linux {
-		erasuresupport.provider()
-	} $else {
-		secrets.ErasureProviderRef{
-			algorithm:    .aes_256_gcm
-			entropy_fn:   erasure_file_fixture_key
-			seal_fn:      erasure_file_fixture_seal
-			open_fn:      erasure_short_aead
-			self_test_fn: erasure_file_fixture_self_test
-		}
-	}
-	mut store := secrets.new_crypto_erasure_store(erasure_config(), provider)!
-	defer {
-		store.destroy()
-	}
-	store.create_epoch('tenant', 1)!
-	plain := [u8(1)]
-	defer {
-		unsafe { plain.free() }
-	}
-	mut file := store.seal_at_rest('tenant', 1, 'record', plain)!
+	mut file := erasure_test_file_envelope()!
 	defer {
 		file.destroy()
 	}
@@ -338,11 +376,7 @@ fn test_erasure_file_publication_and_malformed_envelopes() ! {
 			missing.free()
 		}
 	}
-	$if windows {
-		os.mkdir(dir)!
-	} $else {
-		assert C.mkdir(&char(dir.str), 0o700) == 0
-	}
+	erasure_test_mkdir(dir)!
 	defer {
 		os.rmdir(dir) or { panic(err) }
 	}
@@ -376,6 +410,127 @@ fn test_erasure_file_publication_and_malformed_envelopes() ! {
 	}
 	assert written == expected
 	file.destroy()
+}
+
+fn erasure_test_file_envelope() !secrets.SealedEnvelope {
+	provider := $if linux {
+		erasuresupport.provider()
+	} $else {
+		secrets.ErasureProviderRef{
+			algorithm:    .aes_256_gcm
+			entropy_fn:   erasure_file_fixture_key
+			seal_fn:      erasure_file_fixture_seal
+			open_fn:      erasure_short_aead
+			self_test_fn: erasure_file_fixture_self_test
+		}
+	}
+	val := secrets.new_crypto_erasure_store(erasure_config(), provider)!
+	mut store := &secrets.CryptoErasureStore{}
+	unsafe { *store = val }
+	defer {
+		store.destroy()
+		unsafe { free(store) }
+	}
+	store.create_epoch('tenant', 1)!
+	plain := [u8(1)]
+	defer {
+		unsafe { plain.free() }
+	}
+	env := store.seal_at_rest('tenant', 1, 'record', plain)!
+	return env
+}
+
+fn erasure_test_mkdir(dir string) ! {
+	$if windows {
+		os.mkdir(dir)!
+	} $else {
+		assert C.mkdir(&char(dir.str), 0o700) == 0
+	}
+}
+
+fn test_erasure_file_with_symlinked_parent() ! {
+	$if !windows {
+		mut env := erasure_test_file_envelope()!
+		defer {
+			env.destroy()
+		}
+		tmp := os.temp_dir()
+		dir := '${tmp}${os.path_separator}security-erasure-link-${os.getpid()}'
+		alias := '${dir}-alias'
+		path := '${alias}${os.path_separator}envelope'
+		actual := '${dir}${os.path_separator}envelope'
+		defer {
+			unsafe {
+				tmp.free()
+				dir.free()
+				alias.free()
+				path.free()
+				actual.free()
+			}
+		}
+		erasure_test_mkdir(dir)!
+		defer {
+			os.rmdir(dir) or { panic(err) }
+		}
+		os.symlink(dir, alias)!
+		defer {
+			os.rm(alias) or { panic(err) }
+		}
+		secrets.atomic_write_sealed_file(path, &env)!
+		defer {
+			os.rm(actual) or { panic(err) }
+		}
+		written := os.read_bytes(actual)!
+		expected := env.encode()
+		defer {
+			unsafe {
+				written.free()
+				expected.free()
+			}
+		}
+		assert written == expected
+	}
+}
+
+fn test_erasure_rename_failure_cleans_staged_file() ! {
+	mut env := erasure_test_file_envelope()!
+	defer {
+		env.destroy()
+	}
+	tmp := os.temp_dir()
+	dir := '${tmp}${os.path_separator}security-erasure-rename-${os.getpid()}'
+	target := '${dir}${os.path_separator}envelope'
+	defer {
+		unsafe {
+			tmp.free()
+			dir.free()
+			target.free()
+		}
+	}
+	erasure_test_mkdir(dir)!
+	defer {
+		os.rmdir(dir) or { panic(err) }
+	}
+	erasure_test_mkdir(target)!
+	defer {
+		os.rmdir(target) or { panic(err) }
+	}
+	if _ := secrets.atomic_write_sealed_file(target, &env) {
+		assert false
+	} else {
+		erasure_expect(err, secrets.err_sealed_file)
+	}
+	entries := os.ls(dir)!
+	children := os.ls(target)!
+	defer {
+		unsafe {
+			entries.free()
+			children.free()
+		}
+	}
+	assert children.len == 0
+	assert entries.len == 1
+	assert entries[0] == 'envelope'
 }
 
 fn erasure_worker(mut store secrets.CryptoErasureStore, record string) ! {
