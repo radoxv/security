@@ -4,6 +4,7 @@ import base.errors
 import sync
 
 #flag -I @VMODROOT/secrets
+#flag windows -lbcrypt
 #include "crypto_erasure_file.h"
 
 fn C.security_write_sealed_file(&u8, uint, &u8, uint) i32

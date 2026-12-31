@@ -1,6 +1,7 @@
 #ifndef RADOXV_SECURITY_CRYPTO_ERASURE_FILE_H
 #define RADOXV_SECURITY_CRYPTO_ERASURE_FILE_H
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #ifdef _WIN32
 #include <wchar.h>
 #include <windows.h>
+#include <bcrypt.h>
 
 static int security_write_sealed_file(const unsigned char *path, size_t path_len,
                                      const unsigned char *wire, size_t wire_len) {
@@ -30,11 +32,20 @@ static int security_write_sealed_file(const unsigned char *path, size_t path_len
     size_t dir_len = (size_t)(leaf - target);
     if (dir_len + 48 >= MAX_PATH)
         return 1;
+    uint64_t suffix;
+    if (BCryptGenRandom(NULL, (PUCHAR)&suffix, sizeof suffix,
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        return 1;
     memcpy(tmp, target, dir_len * sizeof(wchar_t));
     HANDLE fd = INVALID_HANDLE_VALUE;
     for (unsigned i = 0; i < 128; i++) {
-        _snwprintf(tmp + dir_len, 48, L".security-sealed.%lu.%u",
-                   (unsigned long)GetCurrentProcessId(), i);
+        int name_len = _snwprintf(tmp + dir_len, MAX_PATH - dir_len,
+                                  L".security-sealed.%lu.%08lx%08lx.%u",
+                                  (unsigned long)GetCurrentProcessId(),
+                                  (unsigned long)(suffix >> 32),
+                                  (unsigned long)(uint32_t)suffix, i);
+        if (name_len < 0 || (size_t)name_len >= MAX_PATH - dir_len)
+            return 1;
         if (_wcsicmp(tmp, target) == 0)
             continue;
         fd = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
@@ -62,6 +73,34 @@ static int security_write_sealed_file(const unsigned char *path, size_t path_len
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
+
+static int security_sealed_suffix(uint64_t *suffix) {
+#ifdef __linux__
+    ssize_t n;
+    do { n = getrandom(suffix, sizeof *suffix, 0); } while (n < 0 && errno == EINTR);
+    if (n == (ssize_t)sizeof *suffix)
+        return 1;
+#endif
+    int fd;
+    do { fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+        return 0;
+    unsigned char *out = (unsigned char *)suffix;
+    size_t off = 0;
+    while (off < sizeof *suffix) {
+        ssize_t got = read(fd, out + off, sizeof *suffix - off);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            break;
+        off += (size_t)got;
+    }
+    close(fd);
+    return off == sizeof *suffix;
+}
 
 static int security_sync_sealed_fd(int fd) {
     int rc;
@@ -84,6 +123,11 @@ static int security_write_sealed_file(const unsigned char *path, size_t path_len
         free(full);
         return 1;
     }
+    uint64_t suffix;
+    if (!security_sealed_suffix(&suffix)) {
+        free(full);
+        return 1;
+    }
     const char *parent = ".";
     if (slash) {
         *slash = 0;
@@ -99,7 +143,8 @@ static int security_write_sealed_file(const unsigned char *path, size_t path_len
     int result = 1, fd = -1;
     char tmp[64];
     for (unsigned i = 0; i < 128; i++) {
-        snprintf(tmp, sizeof tmp, ".security-sealed.%ld.%u", (long)getpid(), i);
+        snprintf(tmp, sizeof tmp, ".security-sealed.%ld.%016" PRIx64 ".%u",
+                 (long)getpid(), suffix, i);
         if (!strcmp(tmp, leaf))
             continue;
         fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
