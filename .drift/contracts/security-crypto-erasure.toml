@@ -1,0 +1,133 @@
+drift = "0.3"
+id = "security-crypto-erasure"
+intent = "Add tenant and epoch scoped cryptographic erasure for authenticated ciphertext at rest without depending on overwrite, unlink, or filesystem discard."
+
+[use]
+profile = "security-api@1"
+
+[scope]
+surface = "security.secrets cryptographic erasure"
+writes = ["in-memory epoch keys", "sealed envelope temporary file", "sealed envelope destination"]
+reads = ["in-memory epoch keys", "sealed envelope"]
+indirect = "none"
+
+[bind]
+code = ["secrets/crypto_erasure*.v"]
+
+[cases.seal-and-open-authenticated-envelope]
+at = ["unit"]
+writes = []
+when.operation = "erasure_roundtrip"
+when.text_arg = "synthetic record payload"
+when.text_secondary = "record-1"
+when.int_arg = 1
+then.ok = true
+then.text_output = "synthetic record payload"
+
+[cases.reject-tampered-record-binding]
+at = ["unit"]
+writes = []
+when.operation = "erasure_open_tampered_record"
+when.text_arg = "record-1"
+when.text_secondary = "record-2"
+then.ok = false
+then.error_code = "120112"
+
+[cases.reject-tampered-ciphertext]
+at = ["unit"]
+writes = []
+when.operation = "erasure_open_tampered_ciphertext"
+when.text_arg = "synthetic record payload"
+when.int_arg = 0
+then.ok = false
+then.error_code = "120112"
+
+[cases.rotate-then-erase-only-selected-epoch]
+at = ["unit"]
+when.operation = "erasure_rotate_and_erase_epoch"
+when.int_arg = 1
+when.int_limit = 2
+when.text_arg = "replacement payload"
+then.ok = false
+then.error_code = "120412"
+then.text_output = "replacement payload"
+then.status = "cryptographic_key_destruction"
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.erase-tenant-without-erasing-other-tenants]
+at = ["unit"]
+when.operation = "erasure_erase_tenant"
+when.text_arg = "tenant-a"
+when.text_secondary = "tenant-b"
+when.int_limit = 2
+then.ok = false
+then.error_code = "120412"
+then.int_output = 2
+then.status = "cryptographic_key_destruction"
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.publish-only-the-sealed-envelope]
+at = ["unit"]
+when.operation = "erasure_atomic_write"
+when.text_arg = "unique synthetic plaintext marker"
+when.text_secondary = "sealed.record"
+then.ok = true
+then.bool_output = false
+then.bool_secondary = true
+then.int_output = { min = 34 }
+
+[cases.reject-unset-algorithm]
+at = ["unit"]
+writes = []
+when.operation = "erasure_config_validate"
+when.text_arg = "unset"
+when.int_input = 1
+when.int_arg = 1
+when.int_limit = 1
+then.ok = false
+then.error_code = "120401"
+then.category = "invalid_input"
+
+[cases.reject-zero-tenant-limit]
+at = ["unit"]
+writes = []
+when.operation = "erasure_config_validate"
+when.text_arg = "aes_256_gcm"
+when.int_input = 0
+when.int_arg = 1
+when.int_limit = 1
+then.ok = false
+then.error_code = "120401"
+then.category = "invalid_input"
+
+[cases.reject-negative-epoch-limit]
+at = ["unit"]
+writes = []
+when.operation = "erasure_config_validate"
+when.text_arg = "aes_256_gcm"
+when.int_input = 1
+when.int_arg = -1
+when.int_limit = 1
+then.ok = false
+then.error_code = "120401"
+then.category = "invalid_input"
+
+[cases.reject-zero-plaintext-limit]
+at = ["unit"]
+writes = []
+when.operation = "erasure_config_validate"
+when.text_arg = "aes_256_gcm"
+when.int_input = 1
+when.int_arg = 1
+when.int_limit = 0
+then.ok = false
+then.error_code = "120401"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:c51e6d558f10"
+assurance_ref = "dr2a:38fd4c1b9466"
+by = "Lukasz Radkiewicz"
+at = 2026-12-31T15:08:49Z

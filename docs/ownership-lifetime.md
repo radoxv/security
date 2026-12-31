@@ -39,7 +39,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `security.primitives` | `NonceGuard`, `Key` |
 | `security.pqc` | `ParsedKeyContainer`, `KemEncapOutput` |
 | `security.inventory` | `CryptoInventory`, `InventoryDiff`, `MigrationPlan` |
-| `security.secrets` | `SecretBytes`, `SecretMeta`, `SecretStore`, `SecretRedactor` |
+| `security.secrets` | `SecretBytes`, `SecretMeta`, `SecretStore`, `SecretRedactor`, `CryptoErasureStore`, `SealedEnvelope` |
 | `security.identity` | `TokenHeader`, `Identity`, `Claims`, `TokenVerifier`, `SessionStore` |
 | `security.capabilities` | `CapabilityRegistry`, `FileReadCapability`, `NetworkEgressCapability` |
 | `security.policy` | `PolicySet` |

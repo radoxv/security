@@ -150,7 +150,7 @@ evaluation and redacted hash-chained audit logs (verified leak-free under
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (15 contracts / 155
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 165
 cases, owner-governed via DRIFT).
 
 ```sh
@@ -162,7 +162,7 @@ make package                                   # reproducible source archive and
 <details>
 <summary>Individual verification targets</summary>
 
-`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make check-ci`, `make lint`, `make bridge-provenance`, `make drift-check`, and `make drift-gate`.
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make coverage`, `make lsan`, `make tsan`, `make check-ci`, `make lint`, `make bridge-provenance`, `make drift-check`, and `make drift-gate`.
 
 </details>
 
