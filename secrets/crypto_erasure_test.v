@@ -492,6 +492,61 @@ fn test_erasure_file_with_symlinked_parent() ! {
 	}
 }
 
+fn erasure_stale_path(dir string, pid int, attempt int) string {
+	return '${dir}${os.path_separator}.security-sealed.${pid}.${attempt}'
+}
+
+fn test_erasure_write_ignores_stale_staging_files_from_same_pid() ! {
+	mut env := erasure_test_file_envelope()!
+	defer {
+		env.destroy()
+	}
+	tmp := os.temp_dir()
+	pid := os.getpid()
+	dir := '${tmp}${os.path_separator}security-erasure-stale-${pid}'
+	target := '${dir}${os.path_separator}envelope'
+	defer {
+		unsafe {
+			tmp.free()
+			dir.free()
+			target.free()
+		}
+	}
+	erasure_test_mkdir(dir)!
+	stale_count := 129
+	defer {
+		for i in 0 .. stale_count {
+			path := erasure_stale_path(dir, pid, i)
+			if os.exists(path) {
+				os.rm(path) or { panic(err) }
+			}
+			unsafe { path.free() }
+		}
+		os.rmdir(dir) or { panic(err) }
+	}
+	for i in 0 .. stale_count {
+		path := erasure_stale_path(dir, pid, i)
+		defer {
+			unsafe { path.free() }
+		}
+		os.write_file(path, 'stale')!
+	}
+
+	secrets.atomic_write_sealed_file(target, &env)!
+	defer {
+		os.rm(target) or { panic(err) }
+	}
+	written := os.read_bytes(target)!
+	expected := env.encode()
+	defer {
+		unsafe {
+			written.free()
+			expected.free()
+		}
+	}
+	assert written == expected
+}
+
 fn test_erasure_rename_failure_cleans_staged_file() ! {
 	mut env := erasure_test_file_envelope()!
 	defer {

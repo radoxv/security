@@ -4,6 +4,9 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+- Use OS-random staging filenames for sealed envelopes so stale files from a
+  reused process ID no longer exhaust the publication attempts.
+
 ## 0.4.0
 
 - Add provider-backed encryption at rest and tenant/epoch cryptographic erasure
