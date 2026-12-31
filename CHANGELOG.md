@@ -4,6 +4,8 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+## 0.4.1
+
 - Use OS-random staging filenames for sealed envelopes so stale files from a
   reused process ID no longer exhaust the publication attempts.
 
