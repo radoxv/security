@@ -64,7 +64,7 @@ else
             cp -- "$name.v" "$payload/"
             for d in primitives pqc inventory secrets identity capabilities policy sandbox provenance attestation updates vulnerabilities privacy privacy_compute examples; do
                 [ -d "$d" ] || die "Missing required module directory: $d"
-                find "$d" -type f -name '*.v' ! -name '*_test.v' \
+                find "$d" -type f \( -name '*.v' ! -name '*_test.v' -o -name '*.h' \) \
                     -exec cp --parents -t "$payload" -- {} +
             done
             for f in *.v; do
