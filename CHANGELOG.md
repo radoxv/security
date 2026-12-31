@@ -4,6 +4,8 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.1
+
 - Use stack scratch for fixed-size HKDF, nonce, and PQC operations. Keep
   variable-length provider output staged to preserve error atomicity.
 - Adopt the 96-rule `gc-none-v053` profile, pin DRIFT `0.19.0`, and use shared
