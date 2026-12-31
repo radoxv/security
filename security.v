@@ -10,7 +10,7 @@ import observe
 import sync
 
 // version is the current library release version matching v.mod.
-pub const version = '0.4.0'
+pub const version = '0.4.1'
 
 // Local stable error codes for root module security (120000..120099).
 pub const err_invalid_config = 120001
