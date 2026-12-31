@@ -15,10 +15,11 @@ OUT ?= .build/dist
 BIN ?=
 MODULE_DIRS := primitives pqc inventory secrets identity capabilities policy sandbox provenance attestation updates vulnerabilities privacy privacy_compute
 FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
+COVERAGE_FILES := $(filter-out %_test.v %_windows.v %_windows.c.v,$(wildcard *.v $(addsuffix /*.v,$(MODULE_DIRS))))
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan tsan zeroize-prod lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
+.PHONY: vmod-shim test coverage fmt vet lsan tsan zeroize-prod lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check check-ci package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -26,6 +27,16 @@ vmod-shim:
 
 test: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/test.py
+
+coverage: vmod-shim
+	test "$$(uname -s)" = Linux
+	rm -rf -- .build/cover
+	mkdir -p .build/cover
+	VMODULES='$(VMODULES_PATH)' '$(V)' -coverage .build/cover test $(MODULE_DIRS) $(wildcard *_test.v)
+	'$(V)' cover --json .build/cover/report.json .build/cover >/dev/null
+	@expected=(); for file in $(COVERAGE_FILES); do \
+		path=$$(realpath -e -- "$$file"); expected+=(--expect "$$path"); \
+	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 84 "$${expected[@]}"
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)
@@ -68,7 +79,7 @@ tsan: zeroize-prod
 endif
 tsan: vmod-shim
 	@mkdir -p .build/tsan
-	@for f in security_test.v primitives/primitives_test.v inventory/inventory_test.v capabilities/capabilities_test.v policy/policy_test.v secrets/secrets_test.v identity/identity_test.v sandbox/sandbox_test.v updates/updates_test.v privacy/privacy_test.v privacy_compute/privacy_compute_test.v; do \
+	@for f in security_test.v primitives/primitives_test.v inventory/inventory_test.v capabilities/capabilities_test.v policy/policy_test.v secrets/secrets_test.v secrets/crypto_erasure_test.v identity/identity_test.v sandbox/sandbox_test.v updates/updates_test.v privacy/privacy_test.v privacy_compute/privacy_compute_test.v; do \
 		test -f "$$f" || { echo "missing required TSan test file: $$f" >&2; exit 1; }; \
 		slug="$${f%.v}"; \
 		slug="$${slug//\//_}"; \

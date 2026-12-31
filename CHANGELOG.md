@@ -4,6 +4,10 @@ All notable changes to `radoxv/security` are documented in this file.
 
 ## [Unreleased]
 
+- Add provider-backed encryption at rest and tenant/epoch cryptographic erasure
+  to `security.secrets`, with atomic ciphertext-only file publication.
+- Gate Linux library line coverage at 84% per file in shared CI v1.0.12.
+
 ## 0.3.1
 
 - Use stack scratch for fixed-size HKDF, nonce, and PQC operations. Keep
