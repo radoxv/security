@@ -338,13 +338,7 @@ pub fn hkdf_sha256_extract_into(salt []u8, ikm []u8, mut dst []u8) !int {
 	if dst.len < hmac_sha256_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than 32 bytes')
 	}
-	if salt.len == 0 {
-		zero_salt := []u8{len: hmac_sha256_bytes, cap: hmac_sha256_bytes}
-		defer {
-			unsafe { zero_salt.free() }
-		}
-		return hmac_sha256_into(zero_salt, ikm, mut dst)
-	}
+	// HMAC pads an empty key with zeros, equivalent to RFC 5869's default salt.
 	return hmac_sha256_into(salt, ikm, mut dst)
 }
 
@@ -386,13 +380,14 @@ pub fn hkdf_sha256_into(salt []u8, ikm []u8, info []u8, mut dst []u8) !int {
 	if dst.len == 0 || dst.len > hkdf_sha256_max_bytes {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid hkdf output length')
 	}
-	mut prk := []u8{len: hmac_sha256_bytes, cap: hmac_sha256_bytes}
+	mut storage := [hmac_sha256_bytes]u8{}
+	mut prk := unsafe { (&u8(&storage[0])).vbytes(storage.len) }
 	defer {
 		memory.zeroize_bytes(mut prk)
-		unsafe { prk.free() }
 	}
 	hkdf_sha256_extract_into(salt, ikm, mut prk)!
-	return hkdf_sha256_expand_into(prk, info, mut dst)
+	hkdf_sha256_expand_into(prk, info, mut dst)!
+	return dst.len
 }
 
 // constant_time_equal compares two byte slices in constant time via vlib crypto.subtle.
@@ -815,7 +810,7 @@ pub fn run_builtin_kat() ! {
 	}
 }
 
-// EntropyFillFn populates dst with cryptographically secure random bytes or fails closed.
+// EntropyFillFn fills the supplied buffer with cryptographically secure random bytes without resizing or replacing it.
 pub type EntropyFillFn = fn (mut dst []u8, user_data voidptr) !
 
 enum EntropyKind {
@@ -868,6 +863,7 @@ pub fn (e EntropySource) fill_into(mut dst []u8) ! {
 	if dst.len == 0 {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'empty entropy destination')
 	}
+	// vlint:allow(mem-into-direct-alloc): Stage arbitrary-length entropy so partial provider failures cannot alter dst.
 	mut scratch := []u8{len: dst.len, cap: dst.len}
 	defer {
 		if scratch.len > 0 {
@@ -875,6 +871,13 @@ pub fn (e EntropySource) fill_into(mut dst []u8) ! {
 		}
 		unsafe { scratch.free() }
 	}
+	e.fill_staged(mut scratch)!
+	for i := 0; i < dst.len; i++ {
+		dst[i] = scratch[i]
+	}
+}
+
+fn (e EntropySource) fill_staged(mut scratch []u8) ! {
 	if e.kind == .os_csprng {
 		rand.read(mut scratch) or {
 			errors.destroy_error(err)
@@ -885,9 +888,6 @@ pub fn (e EntropySource) fill_into(mut dst []u8) ! {
 			errors.destroy_error(err)
 			return errors.new_literal(err_entropy_unavailable, .unavailable, 'custom entropy source failed')
 		}
-	}
-	for i := 0; i < dst.len; i++ {
-		dst[i] = scratch[i]
 	}
 }
 
@@ -1041,12 +1041,17 @@ pub fn (mut g NonceGuard) next_nonce_into(mut dst []u8) !int {
 		g.issued++
 		return nonce_96_bytes
 	}
-	mut tmp := []u8{len: nonce_96_bytes, cap: nonce_96_bytes}
+	mut storage := [nonce_96_bytes]u8{}
+	mut tmp := unsafe { (&u8(&storage[0])).vbytes(storage.len) }
 	defer {
 		memory.zeroize_bytes(mut tmp)
-		unsafe { tmp.free() }
 	}
-	g.entropy.fill_into(mut tmp)!
+	mut staged := tmp
+	unsafe { staged.flags.set(.nofree | .nogrow) }
+	g.entropy.fill_staged(mut staged)!
+	if staged.data != tmp.data || staged.len != tmp.len || staged.cap != tmp.cap {
+		return errors.new_literal(err_entropy_unavailable, .unavailable, 'custom entropy source changed nonce buffer')
+	}
 	for i := 0; i < nonce_96_bytes; i++ {
 		dst[i] = tmp[i]
 	}
@@ -1323,6 +1328,7 @@ pub fn (p AeadProvider) seal_into(key &Key, nonce []u8, plaintext []u8, aad []u8
 	if dst.len < expected_len {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than ciphertext + tag')
 	}
+	// vlint:allow(mem-into-direct-alloc): Stage the full variable-length ciphertext before committing to dst.
 	mut scratch := []u8{len: expected_len, cap: expected_len}
 	defer {
 		if scratch.len > 0 {
@@ -1366,17 +1372,17 @@ pub fn (p AeadProvider) seal_with_guard_into(key &Key, mut guard NonceGuard, pla
 	if dst.len < plaintext.len + p.ref.tag_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than ciphertext + tag')
 	}
-	mut scratch_nonce := []u8{len: p.ref.nonce_bytes, cap: p.ref.nonce_bytes}
+	mut storage := [nonce_96_bytes]u8{}
+	mut scratch_nonce := unsafe { (&u8(&storage[0])).vbytes(storage.len) }
 	defer {
 		memory.zeroize_bytes(mut scratch_nonce)
-		unsafe { scratch_nonce.free() }
 	}
 	guard.next_nonce_into(mut scratch_nonce)!
-	n := p.seal_into(key, scratch_nonce, plaintext, aad, mut dst)!
+	p.seal_into(key, scratch_nonce, plaintext, aad, mut dst)!
 	for i := 0; i < p.ref.nonce_bytes; i++ {
 		dst_nonce[i] = scratch_nonce[i]
 	}
-	return n
+	return plaintext.len + p.ref.tag_bytes
 }
 
 // open_into validates key state, usage, algorithm, nonce/tag lengths, and stages decrypted plaintext atomically (zeroizing scratch on auth failure).
@@ -1397,6 +1403,7 @@ pub fn (p AeadProvider) open_into(key &Key, nonce []u8, ciphertext []u8, aad []u
 	if dst.len < expected_len {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than plaintext')
 	}
+	// vlint:allow(mem-into-direct-alloc): Stage variable-length plaintext to keep dst untouched on authentication failure.
 	mut scratch := []u8{len: expected_len, cap: expected_len}
 	defer {
 		if scratch.len > 0 {
@@ -1503,6 +1510,7 @@ pub fn (p SignatureProvider) sign_into(key &Key, message []u8, mut dst []u8) !in
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'signature destination buffer too small')
 	}
 	staging_len := if sig_bytes > 0 { sig_bytes } else { dst.len }
+	// vlint:allow(mem-into-direct-alloc): The provider chooses variable signature lengths; commit only validated output.
 	mut scratch := []u8{len: staging_len, cap: staging_len}
 	defer {
 		memory.zeroize_bytes(mut scratch)
